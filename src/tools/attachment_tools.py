@@ -11,6 +11,7 @@ from exchangelib import Body, FileAttachment, HTMLBody, ItemAttachment, Message
 
 from .base import BaseTool
 from ..exceptions import ToolExecutionError, ValidationError
+from ..exchange_errors import raise_if_exchange_error
 from ..utils import format_success_response, safe_get, find_message_across_folders, find_message_for_account
 
 
@@ -415,6 +416,8 @@ class DownloadAttachmentTool(BaseTool):
 class AddAttachmentTool(BaseTool):
     """Tool for adding attachments to draft or existing emails."""
 
+    mutates = True
+
     def get_schema(self) -> Dict[str, Any]:
         return {
             "name": "add_attachment",
@@ -498,7 +501,8 @@ class AddAttachmentTool(BaseTool):
                     message = folder.get(id=message_id)
                     if message:
                         break
-                except Exception:
+                except Exception as error:
+                    raise_if_exchange_error(error)
                     continue
 
             if not message:
@@ -567,6 +571,8 @@ class AddAttachmentTool(BaseTool):
 class DeleteAttachmentTool(BaseTool):
     """Tool for removing attachments from email messages."""
 
+    mutates = True
+
     def get_schema(self) -> Dict[str, Any]:
         return {
             "name": "delete_attachment",
@@ -625,7 +631,8 @@ class DeleteAttachmentTool(BaseTool):
                     message = folder.get(id=message_id)
                     if message:
                         break
-                except Exception:
+                except Exception as error:
+                    raise_if_exchange_error(error)
                     continue
 
             if not message:
@@ -1229,6 +1236,8 @@ class GetEmailMimeTool(BaseTool):
 
 class AttachEmailToDraftTool(BaseTool):
     """Tool for attaching an existing email as an embedded message to a draft."""
+
+    mutates = True
 
     def get_schema(self) -> Dict[str, Any]:
         return {

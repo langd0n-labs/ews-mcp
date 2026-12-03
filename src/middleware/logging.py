@@ -2,9 +2,37 @@
 
 import logging
 import sys
+import traceback
 from logging.handlers import RotatingFileHandler
 from pathlib import Path
 from typing import Any, Dict
+
+from ..utils import redact_error_message
+
+
+class DiagnosticRedactionFilter(logging.Filter):
+    """Redact formatted diagnostics before any configured handler writes them."""
+
+    def filter(self, record: logging.LogRecord) -> bool:
+        if getattr(record, "_diagnostics_redacted", False):
+            return True
+        record.msg = redact_error_message(record.getMessage())
+        record.args = ()
+        if record.exc_info:
+            trace = traceback.TracebackException(*record.exc_info)
+            record.exc_text = "\n".join(
+                redact_error_message(part.removesuffix("\n")) for part in trace.format()
+            )
+            record.exc_info = None
+        elif record.exc_text:
+            record.exc_text = redact_error_message(record.exc_text)
+        if record.stack_info:
+            record.stack_info = redact_error_message(record.stack_info)
+        record._diagnostics_redacted = True
+        return True
+
+
+_diagnostic_redaction = DiagnosticRedactionFilter()
 
 
 # Fields whose values must be redacted before being written to any log (audit
@@ -119,16 +147,15 @@ def setup_logging(log_level: str = "INFO") -> None:
         backupCount=3
     )
     error_handler.setLevel(logging.ERROR)
-    error_handler.setFormatter(logging.Formatter(
-        '%(asctime)s - %(name)s - %(levelname)s - [%(filename)s:%(lineno)d] - %(message)s\n%(exc_info)s'
-    ))
+    error_handler.setFormatter(file_handler.formatter)
 
     # Configure root logger
     root_logger = logging.getLogger()
     root_logger.setLevel(getattr(logging, log_level.upper()))
-    root_logger.addHandler(console_handler)
-    root_logger.addHandler(file_handler)
-    root_logger.addHandler(error_handler)
+    for handler in (console_handler, file_handler, error_handler):
+        root_logger.addHandler(handler)
+    for handler in root_logger.handlers:
+        handler.addFilter(_diagnostic_redaction)
 
     # External library logging: WARNING to reduce noise
     logging.getLogger("exchangelib").setLevel(logging.WARNING)
@@ -158,6 +185,7 @@ class AuditLogger:
             '%(asctime)s | %(levelname)s | %(message)s',
             datefmt='%Y-%m-%d %H:%M:%S'
         ))
+        audit_handler.addFilter(_diagnostic_redaction)
         self.logger.addHandler(audit_handler)
         self.logger.setLevel(logging.INFO)
         self.logger.propagate = False  # Don't duplicate to root logger

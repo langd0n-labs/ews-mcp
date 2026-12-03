@@ -2,6 +2,27 @@
 
 ## [Unreleased]
 
+### Fixed (4.0)
+- Bound Exchange work with `EWS_WORKER_POOL_SIZE` (4),
+  `EWS_WORKER_QUEUE_DEPTH` (8), and `EWS_TOOL_DEADLINE_SECONDS` (120).
+  Full queues return a busy error. Mailbox writes that time out in flight
+  report an unknown outcome.
+- `search_emails` accepts integer `max_results` from 0 to 1,000 and integer
+  `offset` from 0 to 10,000. `total_available` is null by default.
+  `include_total` opts in to a count. Search and calendar reads return
+  collected results with `truncated: true` when the deadline expires.
+  Search returns `next_offset` only when it advances the page and the order
+  is reliable. A deadline or folder error makes multi-folder ordering unreliable.
+- `get_calendar` limits reads to 1,000 events and
+  `EWS_CALENDAR_MAX_WINDOWS` (12). `EWS_CALENDAR_WINDOW_DAYS` defaults to 31
+  and accepts values from 1 to 90. Truncated results use `covered_until` for
+  the end of the last fully read window and `next_start` for an advancing
+  start time from a cut window. Clients using `next_start` deduplicate by event ID.
+- REST returns 429 for throttling, 504 for tool timeouts, 409 for unknown
+  mutation outcomes, and 503 for a full worker queue or connection failure.
+- Search reports inaccessible folders with the `ACCESS_DENIED` error code.
+- Audit logs record execution metadata and omit tool arguments.
+
 ### Documentation
 - Repository-wide revamp: the root README is now a single front door
   (version guide, stdio-first quick start); `docs/README.md` maps all

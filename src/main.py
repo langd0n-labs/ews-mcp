@@ -595,21 +595,18 @@ class EWSMCPServer:
                 )
 
             try:
-                result = await tool.safe_execute(**arguments)
+                result, payload = await tool.safe_execute_serialized(arguments)
 
-                # Audit log — AuditLogger.log_operation redacts sensitive
-                # fields (body/token/attachment content) before writing.
                 if self.settings.enable_audit_log:
                     self.audit_logger.log_operation(
                         operation=name,
                         user=self.settings.ews_email,
-                        success=result.get("success", False),
-                        details={"arguments": arguments}
+                        success=result.get("success", False)
                     )
 
                 return [TextContent(
                     type="text",
-                    text=safe_json_dumps(result)
+                    text=payload
                 )]
 
             except Exception as e:
@@ -869,6 +866,7 @@ class EWSMCPServer:
 
     async def run(self):
         """Run the MCP server with comprehensive logging."""
+        warmup_task = None
         try:
             self.logger.info(f"Starting {self.settings.mcp_server_name}")
             self.logger.info(f"Server: {self.settings.ews_server_url or 'autodiscover'}")
@@ -877,7 +875,7 @@ class EWSMCPServer:
 
             # Test connection
             self.logger.info("Testing Exchange connection...")
-            if not self.ews_client.test_connection():
+            if not await self.ews_client.workers.run(self.ews_client.test_connection):
                 self.logger.error("Failed to connect to Exchange server")
                 self.logger.error("Please check your configuration and credentials")
 
@@ -918,7 +916,7 @@ class EWSMCPServer:
                 and getattr(self.settings, "enable_embedding_warmup", True)
             ):
                 try:
-                    asyncio.create_task(self._run_embedding_warmup())
+                    warmup_task = asyncio.create_task(self._run_embedding_warmup())
                 except Exception as exc:
                     self.logger.warning(f"Failed to schedule embedding warmup: {exc}")
 
@@ -961,7 +959,11 @@ class EWSMCPServer:
             raise
         finally:
             # Cleanup
-            self.ews_client.close()
+            if warmup_task is not None:
+                warmup_task.cancel()
+                await asyncio.gather(warmup_task, return_exceptions=True)
+            await self.ews_client.workers.shutdown()
+            await asyncio.to_thread(self.ews_client.close)
             self.logger.info("Server stopped")
 
     async def _run_sse_connection(
@@ -1084,7 +1086,7 @@ class EWSMCPServer:
         last_errors: list = []
         for attempt_idx in range(len(attempts) + 1):
             try:
-                texts, errors = await asyncio.to_thread(_collect)
+                texts, errors = await self.ews_client.workers.run(_collect)
             except Exception as exc:
                 texts, errors = [], [("<top-level>", exc)]
 
@@ -1344,14 +1346,9 @@ class EWSMCPServer:
                     body = b"".join(body_parts)
 
                     # Execute tool
-                    result = await self.openapi_adapter.handle_rest_request(tool_name, body)
-                    status = result.pop("status", 200)
-
-                    # Send response. Use safe_json_dumps so exchangelib
-                    # types (CalendarEventDetails, Decimal, ItemId, naive
-                    # datetimes) don't crash the serialiser (CAL-006 /
-                    # TSK-004 root cause).
-                    response_body = safe_json_dumps(result).encode('utf-8')
+                    status, response_body = await self.openapi_adapter.handle_rest_request(
+                        tool_name, body, serialized=True,
+                    )
                     await send({
                         "type": "http.response.start",
                         "status": status,
@@ -1399,6 +1396,7 @@ class EWSMCPServer:
             host=self.settings.mcp_host,
             port=self.settings.mcp_port,
             log_level=self.settings.log_level.lower(),
+            log_config=None,  # Use the server's redacting log handlers.
             http="h11",
             timeout_keep_alive=http_keep_alive,
             timeout_graceful_shutdown=30,

@@ -32,6 +32,8 @@ from .email_tools import add_reply_prefix, add_forward_prefix
 class CreateDraftTool(BaseTool):
     """Tool for creating draft emails in the Drafts folder."""
 
+    mutates = True
+
     def get_schema(self) -> Dict[str, Any]:
         return {
             "name": "create_draft",
@@ -162,7 +164,7 @@ class CreateDraftTool(BaseTool):
             # Save as draft instead of sending
             message.save()
 
-            self.logger.info(f"Draft saved for {', '.join(request.to)} with {attachment_count} attachment(s)")
+            self.logger.info(f"Draft saved with {attachment_count} attachment(s)")
 
             return format_success_response(
                 "Draft created successfully — check your Drafts folder in OWA/Outlook",
@@ -180,6 +182,8 @@ class CreateDraftTool(BaseTool):
 
 class CreateReplyDraftTool(BaseTool):
     """Tool for creating reply drafts in the Drafts folder."""
+
+    mutates = True
 
     def get_schema(self) -> Dict[str, Any]:
         return {
@@ -407,6 +411,8 @@ class CreateReplyDraftTool(BaseTool):
 class CreateForwardDraftTool(BaseTool):
     """Tool for creating forward drafts in the Drafts folder."""
 
+    mutates = True
+
     def get_schema(self) -> Dict[str, Any]:
         return {
             "name": "create_forward_draft",
@@ -587,6 +593,8 @@ class CreateForwardDraftTool(BaseTool):
 
 class UpdateDraftTool(BaseTool):
     """Update only supplied fields on a saved, unsent message."""
+
+    mutates = True
 
     def get_schema(self) -> Dict[str, Any]:
         return {

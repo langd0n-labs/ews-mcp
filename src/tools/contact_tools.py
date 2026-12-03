@@ -13,6 +13,8 @@ from ..utils import format_success_response, safe_get, ews_id_to_str
 class CreateContactTool(BaseTool):
     """Tool for creating contacts."""
 
+    mutates = True
+
     def get_schema(self) -> Dict[str, Any]:
         return {
             "name": "create_contact",
@@ -150,7 +152,7 @@ class CreateContactTool(BaseTool):
             # Save contact
             contact.save()
 
-            self.logger.info(f"Created contact: {request.given_name} {request.surname}")
+            self.logger.info("Created contact")
 
             return format_success_response(
                 "Contact created successfully",
@@ -167,6 +169,8 @@ class CreateContactTool(BaseTool):
 
 class UpdateContactTool(BaseTool):
     """Tool for updating contacts."""
+
+    mutates = True
 
     def get_schema(self) -> Dict[str, Any]:
         return {
@@ -273,6 +277,8 @@ class UpdateContactTool(BaseTool):
 
 class DeleteContactTool(BaseTool):
     """Tool for deleting contacts."""
+
+    mutates = True
 
     def get_schema(self) -> Dict[str, Any]:
         return {

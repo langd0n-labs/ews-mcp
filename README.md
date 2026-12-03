@@ -69,6 +69,33 @@ docker run -d --name ews-mcp --env-file .env --network host \
 and health at `/livez` `/readyz` `/health`. Legacy transport docs:
 [`docs/legacy/CONNECTION_GUIDE.md`](docs/legacy/CONNECTION_GUIDE.md).
 
+## Exchange worker settings (4.0)
+
+| Environment variable | Default | Effect |
+|---|---:|---|
+| `EWS_WORKER_POOL_SIZE` | 4 | Concurrent Exchange workers |
+| `EWS_WORKER_QUEUE_DEPTH` | 8 | Calls allowed to wait for a worker. A full queue returns `ExchangeBusyError`. |
+| `EWS_TOOL_DEADLINE_SECONDS` | 120 | Tool deadline in seconds, including time in the queue |
+| `EWS_CALENDAR_WINDOW_DAYS` | 31 | Days per calendar query window, from 1 to 90 |
+| `EWS_CALENDAR_MAX_WINDOWS` | 12 | Maximum calendar windows per call |
+
+`search_emails` accepts integer `max_results` from 0 to 1,000 and integer
+`offset` from 0 to 10,000, both inclusive. `total_available` is null by
+default. Set `include_total: true` to request a count. Each exact-phrase page
+reads all earlier raw rows again to find the requested match offset.
+Continue with `next_offset` when present. If a partial search reports
+`has_more: true` without an offset, narrow the search before retrying.
+
+Search and calendar responses set `truncated: true` when they return partial
+results. `get_calendar` returns at most 1,000 events. `covered_until` records
+the end of the last fully read window, when there is one. If a window is cut
+short, `next_start` gives the last event's start time when that time advances
+the request. Use it as the next `start_date` and deduplicate by event ID.
+Follow the narrowing hint when a cut window supplies no `next_start`.
+
+If a mailbox write returns `ToolOutcomeUnknownError`, check mailbox state
+before retrying.
+
 ## What the assistant can do (4.5)
 
 - **Read fast** — `get_mailbox_overview` (morning brief in one call),

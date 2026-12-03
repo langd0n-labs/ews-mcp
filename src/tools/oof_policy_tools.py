@@ -32,7 +32,8 @@ from .base import BaseTool
 from .rule_tools import _match_one
 from .email_tools import ForwardEmailTool
 from .email_tools_draft import CreateForwardDraftTool
-from ..exceptions import ToolExecutionError, ValidationError
+from ..exceptions import ToolExecutionError, ToolOutcomeUnknownError, ToolTimeoutError, ValidationError
+from ..ews_workers import check_tool_deadline
 from ..memory import OOFPolicy, OOFPolicyRepo, RuleRepo
 from ..utils import format_success_response, find_message_for_account, safe_get
 
@@ -151,6 +152,9 @@ class GetOOFPolicyTool(BaseTool):
 class ApplyOOFPolicyTool(BaseTool):
     """Evaluate forward rules against one message and optionally create forwards as drafts."""
 
+    def is_mutating(self, arguments: dict) -> bool:
+        return not bool(arguments.get("dry_run", False))
+
     def get_schema(self) -> Dict[str, Any]:
         return {
             "name": "apply_oof_policy",
@@ -191,6 +195,7 @@ class ApplyOOFPolicyTool(BaseTool):
 
         actions: List[Dict[str, Any]] = []
         for rule in policy.forward_rules:
+            check_tool_deadline()
             if not _match_one(rule.get("match") or {}, message):
                 continue
             to_addr = rule.get("to")
@@ -217,10 +222,14 @@ class ApplyOOFPolicyTool(BaseTool):
                     ),
                     target_mailbox=target_mailbox,
                 )
+                if result.get("error_type") in {ToolTimeoutError.__name__, ToolOutcomeUnknownError.__name__}:
+                    raise ToolOutcomeUnknownError()
                 entry["status"] = "draft_created" if result.get("success") else "error"
                 entry["draft_id"] = result.get("message_id")
                 if not result.get("success"):
                     entry["error"] = result.get("error")
+            except ToolOutcomeUnknownError:
+                raise
             except Exception as exc:
                 entry["status"] = "error"
                 entry["error"] = str(exc)

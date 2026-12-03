@@ -6,6 +6,7 @@ from exchangelib import Folder
 
 from .base import BaseTool
 from ..exceptions import ToolExecutionError, ValidationError
+from ..exchange_errors import raise_if_exchange_error
 from ..utils import format_success_response, safe_get, ews_id_to_str
 
 
@@ -403,6 +404,8 @@ class ManageFolderTool(BaseTool):
     Replaces: create_folder, delete_folder, rename_folder, move_folder.
     """
 
+    mutates = True
+
     def get_schema(self) -> Dict[str, Any]:
         return {
             "name": "manage_folder",
@@ -572,6 +575,7 @@ class ManageFolderTool(BaseTool):
                         account, folder_name_input
                     )
                 except Exception as resolve_exc:
+                    raise_if_exchange_error(resolve_exc)
                     self.logger.debug(
                         f"folder name resolve failed for {folder_name_input!r}: {resolve_exc}"
                     )
@@ -601,6 +605,7 @@ class ManageFolderTool(BaseTool):
                         folder.delete()
                         action = "permanently deleted (no move_to_trash)"
             except Exception as del_exc:
+                raise_if_exchange_error(del_exc)
                 # Exchange returns an informative error for common cases
                 # ("folder not empty", "system folder cannot be deleted",
                 # "insufficient permissions") — bubble it up verbatim so

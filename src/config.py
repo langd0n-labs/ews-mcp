@@ -102,6 +102,11 @@ class Settings(BaseSettings):
     cache_ttl: int = 300
     connection_pool_size: int = 10
     request_timeout: int = 30
+    ews_worker_pool_size: int = Field(default=4, ge=1, le=64)
+    ews_worker_queue_depth: int = Field(default=8, ge=0, le=128)
+    ews_tool_deadline_seconds: float = Field(default=120, gt=0, le=600, allow_inf_nan=False)
+    ews_calendar_window_days: int = Field(default=31, ge=1, le=90)
+    ews_calendar_max_windows: int = Field(default=12, ge=1, le=52)
 
     # Rate limiting
     rate_limit_enabled: bool = True

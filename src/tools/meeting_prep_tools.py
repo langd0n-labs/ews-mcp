@@ -20,6 +20,7 @@ from typing import Any, Dict, List, Optional
 from .base import BaseTool
 from .attachment_tools import ReadAttachmentTool
 from ..exceptions import ToolExecutionError
+from ..exchange_errors import raise_if_exchange_error
 from ..memory import CommitmentRepo, NS
 from ..utils import (
     format_success_response,
@@ -88,6 +89,7 @@ class PrepareMeetingTool(BaseTool):
         try:
             item = account.calendar.get(id=appointment_id)
         except Exception as exc:
+            raise_if_exchange_error(exc)
             raise ToolExecutionError(f"Appointment not found: {exc}")
 
         attendees = self._extract_attendees(item)
@@ -203,7 +205,8 @@ class PrepareMeetingTool(BaseTool):
                     "preview": truncate_text(str(safe_get(msg, "text_body", "") or ""), 200),
                 })
         except Exception as exc:
-            self.logger.debug(f"meeting_prep: inbox scan for {email} failed: {exc}")
+            raise_if_exchange_error(exc)
+            self.logger.debug(f"meeting_prep: inbox scan failed: {exc}")
 
         try:
             sent = getattr(account, "sent", None)
@@ -232,7 +235,8 @@ class PrepareMeetingTool(BaseTool):
                     if collected >= limit:
                         break
         except Exception as exc:
-            self.logger.debug(f"meeting_prep: sent scan for {email} failed: {exc}")
+            raise_if_exchange_error(exc)
+            self.logger.debug(f"meeting_prep: sent scan failed: {exc}")
 
         # Keep the newest N across both directions.
         results.sort(
@@ -257,6 +261,7 @@ class PrepareMeetingTool(BaseTool):
                 subject__icontains=normalised, datetime_received__gte=since
             ).order_by("-datetime_received")[:20]
         except Exception as exc:
+            raise_if_exchange_error(exc)
             self.logger.debug(f"meeting_prep: related_thread search failed: {exc}")
             return []
         return [
@@ -274,7 +279,8 @@ class PrepareMeetingTool(BaseTool):
         out: List[Dict[str, Any]] = []
         try:
             attachments = list(safe_get(item, "attachments", []) or [])
-        except Exception:
+        except Exception as error:
+            raise_if_exchange_error(error)
             return []
         if not attachments:
             return []
@@ -312,5 +318,6 @@ class PrepareMeetingTool(BaseTool):
             else:
                 text = reader._read_excel(content)
             return truncate_text(text, 500)
-        except Exception:
+        except Exception as error:
+            raise_if_exchange_error(error)
             return None

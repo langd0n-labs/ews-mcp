@@ -9,6 +9,7 @@ PRIORITY: #1 - Solves GAL 0-results bug
 """
 
 import asyncio
+from threading import Lock
 import logging
 import time
 from typing import List, Optional, Any, Dict, Tuple
@@ -16,6 +17,7 @@ from difflib import SequenceMatcher
 
 from ..core.person import Person, PersonSource
 from ..exceptions import ToolExecutionError
+from ..exchange_errors import raise_if_exchange_error
 
 # exchangelib symbols used by GAL parsing. Guarded at module top so an
 # import failure surfaces at startup, not deep inside a tool execution.
@@ -40,7 +42,7 @@ except Exception:  # pragma: no cover - import guard
 # impersonated search doesn't leak.
 _NEGATIVE_CACHE_TTL_SECONDS = 60
 _NEGATIVE_CACHE: Dict[Tuple[str, str], float] = {}
-_NEGATIVE_CACHE_LOCK = asyncio.Lock()
+_NEGATIVE_CACHE_LOCK = Lock()
 
 
 def _is_no_results_error(exc: BaseException) -> bool:
@@ -94,13 +96,13 @@ class GALAdapter:
         Returns:
             List of Person objects found via any strategy
         """
-        self.logger.info(f"🔍 GAL Search v3.0: '{query}' (max_results={max_results})")
+        self.logger.info(f"🔍 GAL search (max_results={max_results})")
 
         # Fast path: recent negative lookup. Any find_person run for this
         # query within the TTL returns [] in ~1ms instead of re-hitting the
         # GAL for 20+ seconds.
         cache_key = await self._negative_cache_key(query)
-        async with _NEGATIVE_CACHE_LOCK:
+        with _NEGATIVE_CACHE_LOCK:
             expires = _NEGATIVE_CACHE.get(cache_key)
             if expires is not None and expires > time.time():
                 self.logger.info(
@@ -160,10 +162,10 @@ class GALAdapter:
         if result_count > 0:
             self.logger.info(f"  ✅ GAL Search Complete: {result_count} person(s) found")
         else:
-            self.logger.warning(f"  ⚠️ GAL Search Complete: 0 results for '{query}'")
+            self.logger.warning("GAL search returned no results")
             # Remember this miss so the next identical call returns
             # immediately instead of paying the ~30s strategy walk again.
-            async with _NEGATIVE_CACHE_LOCK:
+            with _NEGATIVE_CACHE_LOCK:
                 _NEGATIVE_CACHE[cache_key] = time.time() + _NEGATIVE_CACHE_TTL_SECONDS
 
         return list(all_results.values())[:max_results]
@@ -178,10 +180,14 @@ class GALAdapter:
         def _get_mbx() -> str:
             try:
                 return str(self.ews_client.account.primary_smtp_address or "").lower()
-            except Exception:
+            except Exception as error:
+                raise_if_exchange_error(error)
                 return ""
-        mbx = await asyncio.to_thread(_get_mbx)
+        mbx = await self.ews_client.workers.run(_get_mbx)
         return mbx, (query or "").strip().lower()
+
+    def _resolve_names(self, **kwargs):
+        return self.ews_client.account.protocol.resolve_names(**kwargs)
 
     async def _search_exact(
         self,
@@ -194,8 +200,8 @@ class GALAdapter:
         This is the original v2.x method, fast but limited.
         """
         try:
-            results = await asyncio.to_thread(
-                self.ews_client.account.protocol.resolve_names,
+            results = await self.ews_client.workers.run(
+                self._resolve_names,
                 names=[query],
                 return_full_contact_data=return_full_data
             )
@@ -218,6 +224,7 @@ class GALAdapter:
             return persons
 
         except Exception as e:
+            raise_if_exchange_error(e)
             # "Name not resolved" is the normal no-match path, not an error.
             if _is_no_results_error(e):
                 self.logger.debug("    resolve_names: no match for this query")
@@ -243,8 +250,8 @@ class GALAdapter:
             # METHOD A: Try resolve_names with wildcard
             # Some Exchange servers support wildcards
             wildcard_query = f"{query}*"
-            results = await asyncio.to_thread(
-                self.ews_client.account.protocol.resolve_names,
+            results = await self.ews_client.workers.run(
+                self._resolve_names,
                 names=[wildcard_query],
                 return_full_contact_data=return_full_data
             )
@@ -275,6 +282,7 @@ class GALAdapter:
             return []
 
         except Exception as e:
+            raise_if_exchange_error(e)
             self.logger.warning(f"    Partial search failed: {e}")
             return []
 
@@ -294,8 +302,8 @@ class GALAdapter:
             # Try searching with domain query
             domain_query = f"*@{domain}"
 
-            results = await asyncio.to_thread(
-                self.ews_client.account.protocol.resolve_names,
+            results = await self.ews_client.workers.run(
+                self._resolve_names,
                 names=[domain_query],
                 return_full_contact_data=return_full_data
             )
@@ -318,6 +326,7 @@ class GALAdapter:
             return persons
 
         except Exception as e:
+            raise_if_exchange_error(e)
             self.logger.warning(f"    Domain search failed: {e}")
             return []
 
@@ -341,8 +350,8 @@ class GALAdapter:
 
             all_persons = []
             try:
-                results = await asyncio.to_thread(
-                    self.ews_client.account.protocol.resolve_names,
+                results = await self.ews_client.workers.run(
+                    self._resolve_names,
                     names=[prefix],
                     return_full_contact_data=False
                 )
@@ -354,7 +363,8 @@ class GALAdapter:
                                 all_persons.append(person)
                         except Exception:
                             continue
-            except Exception:
+            except Exception as error:
+                raise_if_exchange_error(error)
                 pass
 
             if not all_persons:
@@ -389,6 +399,7 @@ class GALAdapter:
             return fuzzy_results
 
         except Exception as e:
+            raise_if_exchange_error(e)
             self.logger.warning(f"    Fuzzy search failed: {e}")
             return []
 
@@ -429,12 +440,14 @@ class GALAdapter:
                     except Exception:
                         continue
             except Exception as e:
+                raise_if_exchange_error(e)
                 self.logger.warning(f"    Contacts folder search failed: {e}")
             return persons
 
         try:
-            return await asyncio.to_thread(_blocking)
+            return await self.ews_client.workers.run(_blocking)
         except Exception as e:
+            raise_if_exchange_error(e)
             self.logger.warning(f"    Contacts folder search failed: {e}")
             return []
 
@@ -505,6 +518,7 @@ class GALAdapter:
             return None
 
         except Exception as e:
+            raise_if_exchange_error(e)
             self.logger.warning(f"Failed to parse resolve result: {e}")
             return None
 

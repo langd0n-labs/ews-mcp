@@ -3,14 +3,17 @@
 import logging
 from typing import Any, Dict, Optional
 from datetime import datetime, timedelta, timezone
+from itertools import islice
 from exchangelib import CalendarItem, Mailbox, Attendee, EWSTimeZone
 
-from .base import BaseTool
+from .base import BaseTool, register_partial_result
 from .calendar_selection import CALENDAR_ID_SCHEMA, select_calendar, verify_item_calendar
 from .calendar_support import (calendar_datetime, recurrence_from_input, calendar_metadata,
                                TIMEZONE_SCHEMA, RECURRENCE_SCHEMA)
 from ..models import CreateAppointmentRequest, MeetingResponse, ShowAsRequest
-from ..exceptions import ToolExecutionError, ValidationError
+from ..exceptions import ToolExecutionError, ToolTimeoutError, ValidationError
+from ..ews_workers import check_tool_deadline
+from ..exchange_errors import raise_if_exchange_error
 from ..utils import format_success_response, safe_get, parse_datetime_tz_aware, make_tz_aware, format_datetime, ews_id_to_str, attach_inline_files, INLINE_ATTACHMENTS_SCHEMA, get_timezone as get_configured_timezone
 
 
@@ -137,6 +140,8 @@ SHOW_AS_SCHEMA = {
 
 class CreateAppointmentTool(BaseTool):
     """Tool for creating calendar appointments."""
+
+    mutates = True
 
     def get_schema(self) -> Dict[str, Any]:
         return {
@@ -265,7 +270,7 @@ class CreateAppointmentTool(BaseTool):
             # Save the appointment
             item.save()
 
-            self.logger.info(f"Created appointment: {request.subject}")
+            self.logger.info("Created appointment")
 
             return format_success_response(
                 "Appointment created successfully",
@@ -313,6 +318,7 @@ class GetCalendarTool(BaseTool):
                         "type": "integer",
                         "description": "Maximum number of events to retrieve",
                         "default": 50,
+                        "minimum": 0,
                         "maximum": 1000
                     },
                     "target_mailbox": {
@@ -326,6 +332,10 @@ class GetCalendarTool(BaseTool):
     async def execute(self, **kwargs) -> Dict[str, Any]:
         """Get calendar events."""
         try:
+            max_results = kwargs.get("max_results", 50)
+            if type(max_results) is not int or max_results < 0:
+                raise ValidationError("max_results must be a non-negative integer.")
+            max_results = min(1000, max_results)
             target_mailbox = kwargs.get("target_mailbox")
             account = self.get_account(target_mailbox)
             mailbox = self.get_mailbox_info(target_mailbox)
@@ -355,68 +365,131 @@ class GetCalendarTool(BaseTool):
                 days_ahead = min(max(1, days_ahead), 90)
                 end_date = start_date + timedelta(days=days_ahead)
 
-            max_results = kwargs.get("max_results", 50)
+            if end_date <= start_date:
+                raise ValidationError("end_date must be after start_date")
 
-            # Query calendar - use only() to fetch specific fields and avoid timezone parsing warnings
-            items = selected_calendar.view(
-                start=start_date,
-                end=end_date
-            ).only(
-                'id', 'subject', 'start', 'end', 'location',
-                'organizer', 'is_all_day', 'required_attendees',
-                'type', 'uid', 'original_start', '_start_timezone',
-                'legacy_free_busy_status'
-            ).order_by('start')
-
-            # Format events
+            coverage = (start_date, 0)
+            config = self.ews_client.config
+            window_size = timedelta(days=config.ews_calendar_window_days)
             events = []
-            for item in items[:max_results]:
-                # Get organizer email safely
-                organizer = safe_get(item, "organizer", None)
-                organizer_email = ""
-                if organizer and hasattr(organizer, "email_address"):
-                    organizer_email = organizer.email_address or ""
+            seen = set()
 
-                # Get attendees safely - filter out None values
-                required_attendees = safe_get(item, "required_attendees", []) or []
-                attendee_emails = [
-                    att.mailbox.email_address
-                    for att in required_attendees
-                    if att and hasattr(att, "mailbox") and att.mailbox and hasattr(att.mailbox, "email_address") and att.mailbox.email_address
-                ]
+            def response():
+                # Snapshot coverage first so it cannot include a window whose
+                # events were appended after the list was copied.
+                covered_until, covered_count = coverage
+                collected = events.copy()
+                truncated = covered_until < end_date
+                message = f"Retrieved {len(collected)} events"
+                continuation = {}
+                if truncated:
+                    if covered_until > start_date:
+                        continuation["covered_until"] = covered_until.isoformat()
+                    if len(collected) > covered_count:
+                        last_start = datetime.fromisoformat(collected[-1]["start"])
+                        if last_start.tzinfo is not None and last_start > start_date:
+                            continuation["next_start"] = collected[-1]["start"]
+                    if "next_start" not in continuation:
+                        message += ". Narrow the date range before retrying."
+                return format_success_response(
+                    message,
+                    events=collected,
+                    start_date=start_date.isoformat(),
+                    end_date=end_date.isoformat(),
+                    mailbox=mailbox,
+                    calendar_id=selected_calendar.id,
+                    truncated=truncated,
+                    **continuation,
+                )
 
-                event_data = {
-                    "item_id": ews_id_to_str(safe_get(item, "id", None)) or "unknown",
-                    "subject": safe_get(item, "subject", "") or "",
-                    "start": safe_get(item, "start", datetime.now()).isoformat(),
-                    "end": safe_get(item, "end", datetime.now()).isoformat(),
-                    "location": safe_get(item, "location", "") or "",
-                    "organizer": organizer_email,
-                    "is_all_day": safe_get(item, "is_all_day", False),
-                    "attendees": attendee_emails,
-                    "show_as": safe_get(item, "legacy_free_busy_status", None),
-                    **calendar_metadata(item)
-                }
-                events.append(event_data)
+            register_partial_result(response)
+            try:
+                for _ in range(config.ews_calendar_max_windows):
+                    window_start, _ = coverage
+                    if window_start >= end_date:
+                        break
+                    check_tool_deadline()
+                    window_end = window_start + min(window_size, end_date - window_start)
+                    # Allow for events already seen in earlier windows and one
+                    # extra event to distinguish a full result from a cut-off.
+                    lookahead_limit = max_results + 1
+                    items = selected_calendar.view(
+                        start=window_start, end=window_end, max_items=lookahead_limit,
+                    ).only(
+                        "id", "subject", "start", "end", "location",
+                        "organizer", "is_all_day", "required_attendees",
+                        "type", "uid", "original_start", "_start_timezone",
+                        "legacy_free_busy_status",
+                    ).order_by("start")
+
+                    rows_read = 0
+                    for item in islice(items, lookahead_limit):
+                        rows_read += 1
+                        if isinstance(item, Exception):
+                            raise item
+                        check_tool_deadline()
+                        item_id = ews_id_to_str(safe_get(item, "id", None))
+                        uid = safe_get(item, "uid", None)
+                        original_start = safe_get(item, "original_start", None)
+                        key = (uid, original_start) if uid and original_start else item_id
+                        if key is not None:
+                            if key in seen:
+                                continue
+                            seen.add(key)
+                        if len(events) == max_results:
+                            return response()
+                        # Get organizer email safely
+                        organizer = safe_get(item, "organizer", None)
+                        organizer_email = ""
+                        if organizer and hasattr(organizer, "email_address"):
+                            organizer_email = organizer.email_address or ""
+
+                        # Get attendees safely - filter out None values
+                        required_attendees = safe_get(item, "required_attendees", []) or []
+                        attendee_emails = [
+                            att.mailbox.email_address
+                            for att in required_attendees
+                            if att and hasattr(att, "mailbox") and att.mailbox and hasattr(att.mailbox, "email_address") and att.mailbox.email_address
+                        ]
+
+                        event_data = {
+                            "item_id": item_id or "unknown",
+                            "subject": safe_get(item, "subject", "") or "",
+                            "start": safe_get(item, "start", datetime.now()).isoformat(),
+                            "end": safe_get(item, "end", datetime.now()).isoformat(),
+                            "location": safe_get(item, "location", "") or "",
+                            "organizer": organizer_email,
+                            "is_all_day": safe_get(item, "is_all_day", False),
+                            "attendees": attendee_emails,
+                            "show_as": safe_get(item, "legacy_free_busy_status", None),
+                            **calendar_metadata(item)
+                        }
+                        events.append(event_data)
+
+                        check_tool_deadline()
+                    # Duplicate rows can exhaust the lookahead budget without
+                    # proving that the window was fully read.
+                    if rows_read == lookahead_limit:
+                        return response()
+                    coverage = (window_end, len(events))
+                check_tool_deadline()
+            except ToolTimeoutError:
+                return response()
 
             self.logger.info(f"Retrieved {len(events)} calendar events")
+            return response()
 
-            return format_success_response(
-                f"Retrieved {len(events)} events",
-                events=events,
-                start_date=start_date.isoformat(),
-                end_date=end_date.isoformat(),
-                mailbox=mailbox,
-                calendar_id=selected_calendar.id
-            )
-
+        except ValidationError:
+            raise
         except Exception as e:
-            self.logger.error(f"Failed to get calendar: {e}")
+            raise_if_exchange_error(e)
             raise ToolExecutionError(f"Failed to get calendar: {e}")
 
 
 class UpdateAppointmentTool(BaseTool):
     """Tool for updating calendar appointments."""
+
+    mutates = True
 
     def get_schema(self) -> Dict[str, Any]:
         return {
@@ -581,6 +654,8 @@ class UpdateAppointmentTool(BaseTool):
 class DeleteAppointmentTool(BaseTool):
     """Tool for deleting calendar appointments."""
 
+    mutates = True
+
     def get_schema(self) -> Dict[str, Any]:
         return {
             "name": "delete_appointment",
@@ -643,6 +718,8 @@ class DeleteAppointmentTool(BaseTool):
 
 class RespondToMeetingTool(BaseTool):
     """Tool for responding to meeting invitations."""
+
+    mutates = True
 
     def get_schema(self) -> Dict[str, Any]:
         return {
@@ -840,6 +917,8 @@ class CheckAvailabilityTool(BaseTool):
             # are not populated, which would incorrectly make busy users appear free.
             availability_results = []
             for email_address, busy_info in zip(normalized_emails, availability_data):
+                if isinstance(busy_info, Exception):
+                    raise_if_exchange_error(busy_info)
                 result = {
                     "email": email_address,
                     "view_type": str(safe_get(busy_info, "view_type", None) or "DetailedMerged"),

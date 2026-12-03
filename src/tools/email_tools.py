@@ -2,11 +2,12 @@
 
 import logging
 import os
-from dataclasses import dataclass, field
 from typing import Any, Dict, List, Optional
 from datetime import datetime
+from itertools import islice
+from pydantic import TypeAdapter, ValidationError as PydanticValidationError
 from exchangelib import Message, Mailbox, FileAttachment, HTMLBody, Body, Folder, ExtendedProperty
-from exchangelib.errors import ErrorTimeoutExpired
+from exchangelib.errors import ErrorAccessDenied, ErrorTimeoutExpired
 from exchangelib.queryset import Q
 
 # Define Flag as ExtendedProperty for setting email flag status
@@ -27,9 +28,11 @@ FLAG_STATUS_MAP = {
 }
 import re
 
-from .base import BaseTool
+from .base import BaseTool, register_partial_result
 from ..models import SendEmailRequest, EmailSearchRequest, EmailDetails
 from ..exceptions import ToolExecutionError, ValidationError
+from ..ews_workers import check_tool_deadline
+from ..exchange_errors import raise_if_exchange_error
 from ..utils import (
     format_success_response, safe_get, truncate_text, parse_datetime_tz_aware,
     find_message_across_folders, find_message_for_account, ews_id_to_str,
@@ -65,8 +68,6 @@ from ..body_format import (
 #   * ``_db_fields_for`` maps the public ``fields=[...]`` projection to
 #     exchangelib DB field names so ``.only(*db_fields)`` can shrink the
 #     EWS payload rather than just trimming it client-side.
-#   * ``_query_total`` calls ``query.count()`` once so the response can
-#     expose ``total_available`` (EWS ``TotalItemsInView``).
 #   * ``_paginate_query`` materialises the result in explicit chunks,
 #     narrowly classifies exchangelib errors, and returns a
 #     ``FolderQueryOutcome`` so the caller can carry the diagnosis into
@@ -145,7 +146,6 @@ _TRANSIENT_EWS_ERROR_NAMES = frozenset({
     "TransportError", "RateLimitError",
 })
 _AUTH_EWS_ERROR_NAMES = frozenset({
-    "ErrorAccessDenied", "ErrorAccessDeniedForSendingEmail",
     "UnauthorizedError", "Unauthorized",
 })
 _CONNECTION_EWS_ERROR_NAMES = frozenset({
@@ -168,6 +168,8 @@ def _classify_ews_error(exc: BaseException) -> str:
         return "THROTTLED"
     if name in _TRANSIENT_EWS_ERROR_NAMES or "timed out" in msg.lower():
         return "TIMEOUT"
+    if isinstance(exc, ErrorAccessDenied):
+        return "ACCESS_DENIED"
     if name in _AUTH_EWS_ERROR_NAMES or "401" in msg or "Unauthorized" in msg:
         return "AUTH_EXPIRED"
     if name in _CONNECTION_EWS_ERROR_NAMES or "Connection aborted" in msg:
@@ -175,90 +177,131 @@ def _classify_ews_error(exc: BaseException) -> str:
     return "UNKNOWN"
 
 
-@dataclass
-class FolderQueryOutcome:
-    """Result of ``_paginate_query`` for a single folder.
-
-    ``items`` is what we actually collected (possibly partial if an
-    error fired mid-iteration). ``error_code`` / ``error_message`` are
-    populated on failure and passed into the response so the caller can
-    tell a full-but-empty result from a truncated one.
-    """
-    items: List[Any] = field(default_factory=list)
-    total_available: Optional[int] = None
-    error_code: Optional[str] = None
-    error_message: Optional[str] = None
+_BOOLEAN = TypeAdapter(bool)
+_SEARCH_MAX_RESULTS = 1000
+_SEARCH_MAX_OFFSET = 10_000
+_SEARCH_FOLDER_ATTRIBUTES = {
+    "inbox": "inbox", "sent": "sent", "drafts": "drafts", "deleted": "trash", "junk": "junk",
+}
 
 
-def _query_total(query: Any, logger: logging.Logger, folder_label: str) -> Optional[int]:
-    """Return ``query.count()`` or None when the call fails.
+def _query_total(query: Any) -> Optional[int]:
+    """Count matches only when the caller requests a total."""
+    count = getattr(query, "count", None)
+    return int(count()) if count is not None else None
 
-    Not every exchangelib queryset supports ``.count()`` cheaply —
-    treating a failure as "unknown" is strictly better than refusing
-    to ship items.
-    """
-    count_method = getattr(query, "count", None)
-    if count_method is None:
-        return None
-    try:
-        return int(count_method())
-    except Exception as exc:
-        logger.debug(
-            "query.count() failed for %s: %s: %s",
-            folder_label, type(exc).__name__, exc,
+
+class SearchPage:
+    """Collect one page plus lookahead, keeping results available during paging."""
+
+    def __init__(self, kwargs, logger, *, folders=1, sort_field=None, descending=True,
+                 accept=None, **metadata):
+        self.maximum = kwargs["max_results"]
+        self.offset = kwargs["offset"]
+        self.include_total = kwargs.get("include_total", False)
+        self.logger = logger
+        self.fields = kwargs.get("fields") or list(LIST_DEFAULT_FIELDS)
+        self.folders = folders
+        self.accept = accept
+        self.skip = self.offset if folders > 1 or accept is not None else 0
+        self.sort_field = sort_field if folders > 1 else None
+        self.descending = descending
+        self.metadata = metadata
+        self.items = []
+        self.errors = []
+        self.totals = []
+        register_partial_result(self.partial_result)
+
+    def response(self, *, deadline=False):
+        # Snapshot the append-only collections before sorting or building the
+        # response. The worker may still be finishing its current EWS page.
+        items = self.items.copy()
+        errors = self.errors.copy()
+        totals = self.totals.copy()
+        if self.sort_field:
+            items.sort(key=lambda entry: entry[0], reverse=self.descending)
+        page = items[self.skip:self.skip + self.maximum + 1] if self.maximum else []
+        results = [item for _, item in page[:self.maximum]]
+        incomplete_merge = self.folders > 1 and (deadline or bool(errors))
+        has_more = deadline or incomplete_merge or len(page) > self.maximum
+        total = None
+        if self.include_total and not deadline and not errors and len(totals) == self.folders:
+            if all(count is not None for count in totals):
+                total = sum(totals)
+
+        message = f"Found {len(results)} matching emails"
+        if deadline:
+            message += ". Search deadline exceeded. Narrow the date range or lower max_results before retrying."
+        if incomplete_merge:
+            message += " Result order and offsets are unreliable for this incomplete multi-folder search."
+        next_offset = self.offset + len(results)
+        can_continue = has_more and bool(results) and not incomplete_merge
+        if can_continue and next_offset > _SEARCH_MAX_OFFSET:
+            message += ". Narrow the search to continue within the offset limit."
+        response = format_success_response(
+            message,
+            items=results, count=len(results), total_available=total, has_more=has_more,
+            truncated=deadline or bool(errors), **self.metadata,
         )
-        return None
+        if can_continue and next_offset <= _SEARCH_MAX_OFFSET:
+            response["next_offset"] = next_offset
+        if errors:
+            if "folders_searched" in self.metadata or "searched_folders" in self.metadata:
+                response["meta"] = {"per_folder_errors": errors}
+            else:
+                response["meta"] = {key: value for key, value in errors[0].items() if key != "folder"}
+        return response
 
+    def partial_result(self):
+        return self.response(deadline=True)
 
-def _paginate_query(
-    query: Any,
-    *,
-    max_results: int,
-    offset: int,
-    chunk_size: int,
-    logger: logging.Logger,
-    folder_label: str,
-) -> FolderQueryOutcome:
-    """Materialise the query in explicit chunks, capturing partial-failure.
+    def folder_error(self, folder, error):
+        raise_if_exchange_error(error)
+        self.errors.append({
+            "folder": folder,
+            "error_code": _classify_ews_error(error),
+            "error_message": f"{type(error).__name__}: {error}",
+        })
+        self.logger.warning("Search of %s failed: %s: %s", folder, type(error).__name__, error)
 
-    * Walks ``query[o:o+chunk_size]`` slices in a for-loop, building up
-      to ``max_results`` items.
-    * Unwraps any mid-iteration exception into a classified error_code
-      on the outcome — prior code swallowed these and returned partial
-      results as "success".
-    * Also calls ``_query_total`` once up front so the response can
-      advertise ``total_available``.
-    """
-    outcome = FolderQueryOutcome()
-    outcome.total_available = _query_total(query, logger, folder_label)
-    target_offset = max(0, int(offset))
-    remaining = max(0, int(max_results))
-    cursor = target_offset
-    chunk_size = max(1, min(chunk_size, 250))
-    while remaining > 0:
-        want = min(chunk_size, remaining)
+    def collect(self, query, folder):
+        # Merged and client-filtered pages apply the offset after collection.
+        cursor = self.offset - self.skip
+        remaining = self.maximum + 1 + self.skip
+        initial_size = len(self.items)
+        total = None
         try:
-            batch = list(query[cursor:cursor + want])
-        except Exception as exc:
-            code = _classify_ews_error(exc)
-            # Log full type at WARNING so ops can catch the real cause
-            # (the Issue 2 diagnostic the bug report wanted to run live).
-            logger.warning(
-                "paginate %s offset=%d chunk=%d raised %s: %s",
-                folder_label, cursor, want, type(exc).__name__, exc,
-            )
-            outcome.error_code = code
-            outcome.error_message = f"{type(exc).__name__}: {exc}"
-            return outcome
-        if not batch:
-            break
-        outcome.items.extend(batch)
-        cursor += len(batch)
-        remaining -= len(batch)
-        # Short batch => queryset exhausted (fewer items than requested).
-        if len(batch) < want:
-            break
-    return outcome
+            while self.maximum and remaining > 0:
+                check_tool_deadline()
+                want = min(50, remaining)
+                read = 0
+                for item in islice(query[cursor:cursor + want], want):
+                    if isinstance(item, Exception):
+                        raise item
+                    read += 1
+                    if self.accept is None or self.accept(item):
+                        key = str(safe_get(item, self.sort_field, "") or "") if self.sort_field else ""
+                        if self.sort_field == "subject":
+                            key = key.casefold()
+                        self.items.append((key, _build_list_item(item, fields=self.fields, folder_name=folder)))
+                        remaining -= 1
+                    check_tool_deadline()
+                cursor += read
+                if read < want:
+                    break
+            if self.include_total:
+                check_tool_deadline()
+                total = _query_total(query)
+        except Exception as error:
+            self.folder_error(folder, error)
+        else:
+            self.totals.append(total)
+
+        ews_call_log(
+            self.logger, "FindItem", result_count=len(self.items) - initial_size,
+            total_available=total, page_offset=self.offset, folder=folder,
+            outcome="partial" if self.errors and self.errors[-1]["folder"] == folder else "ok",
+        )
 
 
 def _build_list_item(
@@ -739,6 +782,7 @@ async def resolve_folder_for_account(account, folder_identifier: str):
             try:
                 return traverse_folder_path(start_folder, parts)
             except ToolExecutionError as e:
+                raise_if_exchange_error(e)
                 path_errors.append(str(e))
 
         raise ToolExecutionError(
@@ -761,8 +805,8 @@ async def resolve_folder_for_account(account, folder_identifier: str):
                 found = search_folder_tree(child, target_name, max_depth, current_depth + 1)
                 if found:
                     return found
-        except Exception:
-            pass
+        except Exception as error:
+            raise_if_exchange_error(error)
 
         return None
 
@@ -795,6 +839,11 @@ async def resolve_folder(ews_client, folder_identifier: str):
 
 class SendEmailTool(BaseTool):
     """Tool for sending emails."""
+
+    mutates = True
+
+    def is_mutating(self, arguments: dict) -> bool:
+        return not bool(arguments.get("dry_run", False))
 
     def get_schema(self) -> Dict[str, Any]:
         return {
@@ -952,7 +1001,7 @@ class SendEmailTool(BaseTool):
                             )
                             message.attach(attachment)
                             attachment_count += 1
-                            self.logger.info(f"Attached file: {file_name} ({len(content)} bytes)")
+                            self.logger.info(f"Attached file ({len(content)} bytes)")
                     except FileNotFoundError:
                         raise ToolExecutionError(f"Attachment file not found: {file_path}")
                     except PermissionError:
@@ -994,7 +1043,7 @@ class SendEmailTool(BaseTool):
 
             # Send the message (attachments are included automatically)
             message.send()
-            self.logger.info(f"Message sent to {', '.join(request.to)} with {attachment_count} attachment(s)")
+            self.logger.info(f"Message sent with {attachment_count} attachment(s)")
 
             # FINAL VERIFICATION: Check message body after send
             if hasattr(message, 'body') and message.body and len(str(message.body).strip()) > 0:
@@ -1186,6 +1235,7 @@ class SearchEmailsTool(BaseTool):
                     "offset": {
                         "type": "integer",
                         "minimum": 0,
+                        "maximum": _SEARCH_MAX_OFFSET,
                         "default": 0,
                         "description": (
                             "Skip this many matches before returning results. "
@@ -1217,11 +1267,17 @@ class SearchEmailsTool(BaseTool):
                         "type": "string",
                         "description": "End date (ISO 8601 format)"
                     },
+                    "include_total": {
+                        "type": "boolean",
+                        "default": False,
+                        "description": "Count matches to populate total_available. Can be slow on broad searches."
+                    },
                     "max_results": {
                         "type": "integer",
                         "description": "Maximum number of results",
                         "default": 50,
-                        "maximum": 1000
+                        "minimum": 0,
+                        "maximum": _SEARCH_MAX_RESULTS
                     },
                     "keywords": {
                         "type": "string",
@@ -1283,7 +1339,7 @@ class SearchEmailsTool(BaseTool):
     # share most filters; full_text has its own query/search_in/exact_phrase.
     _ALLOWED_PARAMS: set = {
         # Routing
-        "mode", "folder", "target_mailbox", "max_results", "offset",
+        "mode", "folder", "target_mailbox", "max_results", "offset", "include_total",
         # Quick + advanced shared
         "subject_contains", "from_address", "to_address", "sender",
         "recipient", "body_contains", "query",
@@ -1328,14 +1384,26 @@ class SearchEmailsTool(BaseTool):
     async def execute(self, **kwargs) -> Dict[str, Any]:
         """Route to appropriate search mode."""
         self._validate_kwargs(kwargs)
-        mode = kwargs.get("mode", "quick")
+        try:
+            kwargs["include_total"] = _BOOLEAN.validate_python(kwargs.get("include_total", False))
+        except PydanticValidationError as error:
+            raise ValidationError("include_total must be a boolean.") from error
 
+        mode = kwargs.get("mode", "quick")
+        paging = (
+            ("max_results", 250 if mode == "advanced" else 50, _SEARCH_MAX_RESULTS),
+            ("offset", 0, _SEARCH_MAX_OFFSET),
+        )
+        for name, default, maximum in paging:
+            value = kwargs.get(name, default)
+            if type(value) is not int or not 0 <= value <= maximum:
+                raise ValidationError(f"{name} must be an integer from 0 to {maximum}.")
+            kwargs[name] = value
         if mode == "advanced":
             return await self._search_advanced(**kwargs)
-        elif mode == "full_text":
+        if mode == "full_text":
             return await self._search_full_text(**kwargs)
-        else:
-            return await self._search_quick(**kwargs)
+        return await self._search_quick(**kwargs)
 
     async def _search_quick(self, **kwargs) -> Dict[str, Any]:
         """Quick search: filter by subject, sender, date, read status, attachments.
@@ -1345,7 +1413,6 @@ class SearchEmailsTool(BaseTool):
         ``to_address``) — the schema previously advertised both spellings
         but only the ``*_address`` forms were wired up.
         """
-        from tenacity import retry, stop_after_attempt, wait_exponential, retry_if_exception_type
         import socket
 
         target_mailbox = kwargs.get("target_mailbox")
@@ -1431,87 +1498,24 @@ class SearchEmailsTool(BaseTool):
                 query = query.filter(datetime_received__lte=end)
 
             query = query.order_by('-datetime_received')
-            max_results = kwargs.get("max_results", 50)
-            offset = max(0, int(kwargs.get("offset", 0)))
-
-            # Field projection: if the caller supplied ``fields=[...]``,
-            # the response items will be restricted to that set. When
-            # omitted, we use the list-default (no raw body; snippet only).
-            fields = kwargs.get("fields") or list(LIST_DEFAULT_FIELDS)
-            only_fields = _db_fields_for(fields)
-            if only_fields:
-                try:
-                    query = query.only(*only_fields)
-                except Exception as only_exc:
-                    self.logger.debug(
-                        "query.only(%s) rejected: %s", only_fields, only_exc,
-                    )
-
-            folder_label = safe_get(folder, "name", "inbox")
-            start_time = datetime.now()
-            outcome = _paginate_query(
-                query,
-                max_results=max_results,
-                offset=offset,
-                chunk_size=50,
-                logger=self.logger,
-                folder_label=folder_label,
-            )
-
-            emails: List[Dict[str, Any]] = [
-                _build_list_item(e, fields=fields, folder_name=folder_label)
-                for e in outcome.items
-            ]
-            duration_ms = int((datetime.now() - start_time).total_seconds() * 1000)
-            ews_call_log(
-                self.logger, "FindItem",
-                duration_ms=duration_ms,
-                result_count=len(emails),
-                total_available=outcome.total_available,
-                page_offset=offset,
-                folder=folder_label,
-                outcome="ok" if outcome.error_code is None else outcome.error_code,
-                extra_fields={"tool": "search_emails.quick"},
-            )
-
-            response: Dict[str, Any] = {
-                "items": emails,
-                "count": len(emails),
-                "total_available": outcome.total_available,
-                "mailbox": mailbox,
-            }
-            if (
-                outcome.total_available is not None
-                and len(emails) + offset < outcome.total_available
-            ):
-                response["next_offset"] = offset + len(emails)
-            if outcome.error_code:
-                response["meta"] = {
-                    "error_code": outcome.error_code,
-                    "error_message": outcome.error_message,
-                }
-
-            return format_success_response(
-                f"Found {len(emails)} matching emails",
-                **response,
-            )
+            page = SearchPage(kwargs, self.logger, mailbox=mailbox)
+            query = self._project_search_query(query, page.fields)
+            page.collect(query, safe_get(folder, "name", "inbox"))
+            return page.response()
 
         except (ErrorTimeoutExpired, socket.timeout) as e:
-            self.logger.error(f"Search timed out: {e}")
             raise ToolExecutionError(
-                f"Search timed out. Try adding start_date/end_date, reducing max_results, or adding more filters."
-            )
+                "Search timed out. Narrow the date range or lower max_results before retrying."
+            ) from e
         except ToolExecutionError:
             raise
         except Exception as e:
-            self.logger.error(f"Failed to search emails: {e}")
             raise ToolExecutionError(f"Failed to search emails: {e}")
 
     async def _search_advanced(self, **kwargs) -> Dict[str, Any]:
         """Advanced search: multi-folder with sort, categories, importance, keywords."""
         target_mailbox = kwargs.get("target_mailbox")
         search_scope = kwargs.get("search_scope", ["inbox"])
-        max_results = kwargs.get("max_results", 250)
         sort_by = kwargs.get("sort_by", "datetime_received")
         sort_order = kwargs.get("sort_order", "descending")
 
@@ -1519,19 +1523,7 @@ class SearchEmailsTool(BaseTool):
             account = self.get_account(target_mailbox)
             mailbox = self.get_mailbox_info(target_mailbox)
 
-            folder_map = {
-                "inbox": account.inbox,
-                "sent": account.sent,
-                "drafts": account.drafts,
-                "deleted": account.trash,
-                "junk": account.junk
-            }
-
-            folders = []
-            for folder_name in search_scope:
-                folder = folder_map.get(folder_name.lower())
-                if folder:
-                    folders.append(folder)
+            folders = [name for name in search_scope if name.lower() in _SEARCH_FOLDER_ATTRIBUTES]
 
             if not folders:
                 raise ToolExecutionError(f"No valid folders found in search_scope: {search_scope}")
@@ -1580,144 +1572,30 @@ class SearchEmailsTool(BaseTool):
             for q_filter in q_filters[1:]:
                 combined_filter &= q_filter
 
-            # Field projection (Bug 6). Default: no body.
-            fields = kwargs.get("fields") or list(LIST_DEFAULT_FIELDS)
-            offset = max(0, int(kwargs.get("offset", 0)))
-            only_fields = _db_fields_for(fields)
-
-            all_results: List[Dict[str, Any]] = []
-            per_folder_errors: List[Dict[str, Any]] = []
-            total_available_sum: Optional[int] = 0
-            some_total_unknown = False
-
-            per_folder_budget = (
-                max_results // len(folders) if len(folders) > 1 else max_results
+            # Preserve the supported cross-folder sort orders.
+            merge_field = sort_by if sort_by in {"datetime_received", "subject"} else None
+            descending = sort_order == "descending"
+            page = SearchPage(
+                kwargs, self.logger, folders=len(folders), sort_field=merge_field,
+                descending=descending, folders_searched=search_scope, mailbox=mailbox,
             )
-            start_time = datetime.now()
-
-            for folder in folders:
-                folder_name = safe_get(folder, "name", "Unknown")
+            sort_field = f"-{sort_by}" if descending and not sort_by.startswith("-") else sort_by
+            for folder_name in folders:
                 try:
-                    query = folder.filter(combined_filter)
-                    if only_fields:
-                        try:
-                            query = query.only(*only_fields)
-                        except Exception as only_exc:
-                            # .only() can reject unknown fields on older
-                            # exchangelib versions — fall back to full
-                            # projection rather than fail the search.
-                            self.logger.debug(
-                                "query.only(%s) rejected on %s: %s",
-                                only_fields, folder_name, only_exc,
-                            )
-                    sort_field = sort_by
-                    if sort_order == "descending" and not sort_field.startswith('-'):
-                        sort_field = f"-{sort_field}"
-                    query = query.order_by(sort_field)
-                except Exception as setup_exc:
-                    # Filter/sort setup itself failed — classify and carry.
-                    per_folder_errors.append({
-                        "folder": folder_name,
-                        "error_code": _classify_ews_error(setup_exc),
-                        "error_message": f"{type(setup_exc).__name__}: {setup_exc}",
-                    })
-                    self.logger.warning(
-                        "advanced-search setup on %s failed: %s: %s",
-                        folder_name, type(setup_exc).__name__, setup_exc,
-                    )
-                    some_total_unknown = True
+                    check_tool_deadline()
+                    folder = getattr(account, _SEARCH_FOLDER_ATTRIBUTES[folder_name.lower()])
+                    folder_name = safe_get(folder, "name", folder_name)
+                    query = folder.filter(combined_filter).order_by(sort_field)
+                    query = self._project_search_query(query, page.fields, (merge_field,) if merge_field else ())
+                except Exception as error:
+                    page.folder_error(folder_name, error)
                     continue
-
-                outcome = _paginate_query(
-                    query,
-                    max_results=per_folder_budget,
-                    offset=offset,
-                    chunk_size=50,
-                    logger=self.logger,
-                    folder_label=folder_name,
-                )
-                ews_call_log(
-                    self.logger, "FindItem",
-                    result_count=len(outcome.items),
-                    total_available=outcome.total_available,
-                    page_offset=offset,
-                    folder=folder_name,
-                    outcome="ok" if outcome.error_code is None else outcome.error_code,
-                    error_type=(
-                        outcome.error_message.split(":", 1)[0]
-                        if outcome.error_message else None
-                    ),
-                    extra_fields={"tool": "search_emails.advanced"},
-                )
-
-                if outcome.total_available is None:
-                    some_total_unknown = True
-                elif total_available_sum is not None:
-                    total_available_sum += outcome.total_available
-
-                if outcome.error_code:
-                    per_folder_errors.append({
-                        "folder": folder_name,
-                        "error_code": outcome.error_code,
-                        "error_message": outcome.error_message,
-                    })
-
-                for email in outcome.items:
-                    all_results.append(
-                        _build_list_item(email, fields=fields, folder_name=folder_name)
-                    )
-
-            if len(folders) > 1:
-                reverse = (sort_order == "descending")
-                if sort_by == "datetime_received":
-                    all_results.sort(key=lambda x: x.get("received_time") or "", reverse=reverse)
-                elif sort_by == "subject":
-                    all_results.sort(key=lambda x: x.get("subject") or "", reverse=reverse)
-
-            all_results = all_results[:max_results]
-
-            # total_available is a sum across folders when every folder
-            # reported a count; None if at least one was unknown.
-            total_available: Optional[int] = (
-                None if some_total_unknown else total_available_sum
-            )
-
-            meta: Dict[str, Any] = {}
-            if per_folder_errors:
-                meta["per_folder_errors"] = per_folder_errors
-
-            response: Dict[str, Any] = {
-                "items": all_results,
-                "count": len(all_results),
-                "total_available": total_available,
-                "folders_searched": search_scope,
-                "mailbox": mailbox,
-            }
-            if total_available is not None and len(all_results) + offset < total_available:
-                response["next_offset"] = offset + len(all_results)
-            if meta:
-                response["meta"] = meta
-
-            duration_ms = int((datetime.now() - start_time).total_seconds() * 1000)
-            ews_call_log(
-                self.logger, "search_emails.advanced_total",
-                duration_ms=duration_ms,
-                result_count=len(all_results),
-                total_available=total_available,
-                page_offset=offset,
-                outcome="ok" if not per_folder_errors else "partial",
-                extra_fields={"folders": len(folders)},
-            )
-
-            return format_success_response(
-                f"Found {len(all_results)} result(s)",
-                **response,
-            )
+                page.collect(query, folder_name)
+            return page.response()
 
         except ToolExecutionError:
             raise
         except Exception as e:
-            self.logger.exception(f"Failed to perform advanced search: {e}")
             raise ToolExecutionError(
                 f"Failed to perform advanced search: {type(e).__name__}: {e}"
             )
@@ -1731,11 +1609,8 @@ class SearchEmailsTool(BaseTool):
         # _search_quick.
         query_text = kwargs.get("query") or kwargs.get("search_query")
         search_scope = kwargs.get("search_scope", ["inbox", "sent"])
-        max_results = kwargs.get("max_results", 50)
         search_in = kwargs.get("search_in", ["subject", "body"])
         exact_phrase = kwargs.get("exact_phrase", False)
-        # Field projection (Bug 6). Default: list-default keys, no body.
-        fields = kwargs.get("fields") or list(LIST_DEFAULT_FIELDS)
 
         if not query_text:
             # ValidationError maps to HTTP 400 in the openapi_adapter; raising
@@ -1751,164 +1626,71 @@ class SearchEmailsTool(BaseTool):
 
             search_query = query_text.lower()
 
-            folder_map = {
-                "inbox": account.inbox,
-                "sent": account.sent,
-                "drafts": account.drafts,
-                "deleted": account.trash,
-                "junk": account.junk
-            }
+            folders = [name for name in search_scope if name.lower() in _SEARCH_FOLDER_ATTRIBUTES]
 
-            folders_to_search = []
-            for folder_name in search_scope:
-                folder = folder_map.get(folder_name.lower())
-                if folder:
-                    folders_to_search.append(folder)
-
-            if not folders_to_search:
+            if not folders:
                 raise ToolExecutionError("No valid folders to search")
 
-            only_fields = _db_fields_for(fields)
-            offset = max(0, int(kwargs.get("offset", 0)))
-            all_results: List[Dict[str, Any]] = []
-            per_folder_errors: List[Dict[str, Any]] = []
-            total_available_sum: Optional[int] = 0
-            some_total_unknown = False
-            start_time = datetime.now()
+            filters = [Q(**{f"{field}__contains": query_text})
+                       for field in ("subject", "body") if field in search_in]
+            def matches_phrase(item):
+                for source, attribute in (("subject", "subject"), ("body", "text_body")):
+                    if source in search_in and search_query in (safe_get(item, attribute, "") or "").lower():
+                        return True
+                if "attachments" in search_in:
+                    return any(
+                        search_query in (safe_get(att, "name", "") or "").lower()
+                        for att in (safe_get(item, "attachments", []) or [])
+                    )
+                return False
 
-            for folder in folders_to_search:
-                folder_name = safe_get(folder, "name", "Unknown")
+            page = SearchPage(
+                kwargs, self.logger, folders=len(folders), sort_field="datetime_received",
+                accept=matches_phrase if exact_phrase else None,
+                query=query_text, searched_folders=search_scope, mailbox=mailbox,
+            )
+            if not filters:
+                return page.response()
+            combined_filter = filters[0]
+            for condition in filters[1:]:
+                combined_filter |= condition
+
+            extra_fields = ["datetime_received"]
+            if exact_phrase:
+                extra_fields.extend(
+                    attribute for source, attribute in (
+                        ("subject", "subject"), ("body", "text_body"), ("attachments", "attachments"),
+                    ) if source in search_in
+                )
+
+            for folder_name in folders:
                 try:
-                    q_filters = []
-                    if "subject" in search_in:
-                        q_filters.append(Q(subject__contains=query_text))
-                    if "body" in search_in:
-                        q_filters.append(Q(body__contains=query_text))
-
-                    if not q_filters:
-                        continue
-
-                    combined_filter = q_filters[0]
-                    for f in q_filters[1:]:
-                        combined_filter |= f
-
-                    query = folder.filter(combined_filter).order_by('-datetime_received')
-                    if only_fields:
-                        try:
-                            query = query.only(*only_fields)
-                        except Exception as only_exc:
-                            self.logger.debug(
-                                "query.only(%s) rejected on %s: %s",
-                                only_fields, folder_name, only_exc,
-                            )
-                except Exception as setup_exc:
-                    per_folder_errors.append({
-                        "folder": folder_name,
-                        "error_code": _classify_ews_error(setup_exc),
-                        "error_message": f"{type(setup_exc).__name__}: {setup_exc}",
-                    })
-                    self.logger.warning(
-                        "full-text setup on %s failed: %s: %s",
-                        folder_name, type(setup_exc).__name__, setup_exc,
-                    )
-                    some_total_unknown = True
+                    check_tool_deadline()
+                    folder = getattr(account, _SEARCH_FOLDER_ATTRIBUTES[folder_name.lower()])
+                    folder_name = safe_get(folder, "name", folder_name)
+                    query = folder.filter(combined_filter).order_by("-datetime_received")
+                    query = self._project_search_query(query, page.fields, extra_fields)
+                except Exception as error:
+                    page.folder_error(folder_name, error)
                     continue
-
-                outcome = _paginate_query(
-                    query,
-                    max_results=max_results,
-                    offset=offset,
-                    chunk_size=50,
-                    logger=self.logger,
-                    folder_label=folder_name,
-                )
-                ews_call_log(
-                    self.logger, "FindItem",
-                    result_count=len(outcome.items),
-                    total_available=outcome.total_available,
-                    page_offset=offset,
-                    folder=folder_name,
-                    outcome="ok" if outcome.error_code is None else outcome.error_code,
-                    extra_fields={"tool": "search_emails.full_text"},
-                )
-                if outcome.total_available is None:
-                    some_total_unknown = True
-                elif total_available_sum is not None:
-                    total_available_sum += outcome.total_available
-                if outcome.error_code:
-                    per_folder_errors.append({
-                        "folder": folder_name,
-                        "error_code": outcome.error_code,
-                        "error_message": outcome.error_message,
-                    })
-
-                for item in outcome.items:
-                    # Exact-phrase post-filter stays client-side: the
-                    # EWS ``__contains`` filter already narrowed us.
-                    item_text = ""
-                    if "subject" in search_in:
-                        item_text += (safe_get(item, "subject", "") or "").lower() + " "
-                    if "body" in search_in:
-                        item_text += (safe_get(item, "text_body", "") or "").lower() + " "
-                    attachment_match = False
-                    if "attachments" in search_in and hasattr(item, "attachments") and item.attachments:
-                        for att in item.attachments:
-                            att_name = (safe_get(att, "name", "") or "").lower()
-                            if search_query in att_name:
-                                attachment_match = True
-                                break
-                    if exact_phrase and search_query not in item_text and not attachment_match:
-                        continue
-                    all_results.append(
-                        _build_list_item(item, fields=fields, folder_name=folder_name)
-                    )
-
-            all_results.sort(
-                key=lambda x: x.get("received_time") or "",
-                reverse=True,
-            )
-            all_results = all_results[:max_results]
-
-            total_available: Optional[int] = (
-                None if some_total_unknown else total_available_sum
-            )
-
-            response: Dict[str, Any] = {
-                "items": all_results,
-                "count": len(all_results),
-                "total_available": total_available,
-                "query": query_text,
-                "searched_folders": search_scope,
-                "mailbox": mailbox,
-            }
-            if total_available is not None and len(all_results) + offset < total_available:
-                response["next_offset"] = offset + len(all_results)
-            if per_folder_errors:
-                response["meta"] = {"per_folder_errors": per_folder_errors}
-
-            duration_ms = int((datetime.now() - start_time).total_seconds() * 1000)
-            ews_call_log(
-                self.logger, "search_emails.full_text_total",
-                duration_ms=duration_ms,
-                result_count=len(all_results),
-                total_available=total_available,
-                page_offset=offset,
-                outcome="ok" if not per_folder_errors else "partial",
-                extra_fields={"folders": len(folders_to_search)},
-            )
-
-            return format_success_response(
-                f"Found {len(all_results)} emails matching '{query_text}'",
-                **response,
-            )
+                page.collect(query, folder_name)
+            return page.response()
 
         except ToolExecutionError:
             raise
         except Exception as e:
-            self.logger.exception(f"Failed to perform full-text search: {e}")
             raise ToolExecutionError(
                 f"Failed to perform full-text search: {type(e).__name__}: {e}"
             )
+
+    def _project_search_query(self, query, fields, extra_fields=()):
+        only_fields = tuple(dict.fromkeys((*_db_fields_for(fields), *extra_fields)))
+        try:
+            return query.only(*only_fields)
+        except Exception as error:
+            raise_if_exchange_error(error)
+            self.logger.debug("Search projection %s rejected: %s", only_fields, error)
+            return query
 
 
 class GetEmailDetailsTool(BaseTool):
@@ -2164,6 +1946,7 @@ class GetEmailsBulkTool(BaseTool):
         try:
             fetched = list(account.fetch([Message(id=mid) for mid in clean_ids]))
         except Exception as exc:
+            raise_if_exchange_error(exc)
             self.logger.exception(
                 "get_emails_bulk: batch fetch failed: %s: %s",
                 type(exc).__name__, exc,
@@ -2179,6 +1962,8 @@ class GetEmailsBulkTool(BaseTool):
         # can surface per-id errors correctly.
         for requested_id, fetched_item in zip(clean_ids, fetched):
             if isinstance(fetched_item, BaseException):
+                if isinstance(fetched_item, Exception):
+                    raise_if_exchange_error(fetched_item)
                 errors.append({
                     "message_id": requested_id,
                     "error_code": (
@@ -2279,6 +2064,8 @@ class GetEmailsBulkTool(BaseTool):
 class DeleteEmailTool(BaseTool):
     """Tool for deleting emails."""
 
+    mutates = True
+
     def get_schema(self) -> Dict[str, Any]:
         return {
             "name": "delete_email",
@@ -2373,6 +2160,8 @@ class DeleteEmailTool(BaseTool):
 class MoveEmailTool(BaseTool):
     """Tool for moving emails between folders."""
 
+    mutates = True
+
     def get_schema(self) -> Dict[str, Any]:
         return {
             "name": "move_email",
@@ -2457,6 +2246,8 @@ class MoveEmailTool(BaseTool):
 
 class UpdateEmailTool(BaseTool):
     """Tool for updating email properties."""
+
+    mutates = True
 
     def get_schema(self) -> Dict[str, Any]:
         return {
@@ -2545,7 +2336,7 @@ class UpdateEmailTool(BaseTool):
             # Save changes
             message.save()
 
-            self.logger.info(f"Email {message_id} updated in mailbox {mailbox}: {updates}")
+            self.logger.info(f"Email {message_id} updated")
 
             return format_success_response(
                 "Email updated successfully",
@@ -2563,6 +2354,8 @@ class UpdateEmailTool(BaseTool):
 
 class CopyEmailTool(BaseTool):
     """Tool for copying emails to another folder."""
+
+    mutates = True
 
     def get_schema(self) -> Dict[str, Any]:
         return {
@@ -2632,7 +2425,7 @@ class CopyEmailTool(BaseTool):
 
             subject = safe_get(message, 'subject', 'No Subject')
 
-            self.logger.info(f"Copied email '{subject}' from {source_folder_name} to {dest_name} in mailbox: {mailbox}")
+            self.logger.info("Copied email")
 
             # exchangelib returns either a Message-like object (with .id) or
             # the bare ItemId after a copy. Handle both — earlier versions
@@ -2662,6 +2455,8 @@ class CopyEmailTool(BaseTool):
 
 class ReplyEmailTool(BaseTool):
     """Tool for replying to emails while preserving conversation thread."""
+
+    mutates = True
 
     def get_schema(self) -> Dict[str, Any]:
         return {
@@ -2759,7 +2554,7 @@ class ReplyEmailTool(BaseTool):
             else:
                 # Reply: just original sender
                 reply_to_recipients = [Mailbox(email_address=original_from_email)]
-                self.logger.info(f"Reply to {original_from_email}")
+                self.logger.info("Replying to sender")
 
             # Build the complete reply body manually
             # 1. User's message at top.
@@ -2868,7 +2663,7 @@ class ReplyEmailTool(BaseTool):
                             )
                             message.attach(attachment)
                             new_attachment_count += 1
-                            self.logger.info(f"Attached file: {file_name} ({len(content)} bytes)")
+                            self.logger.info(f"Attached file ({len(content)} bytes)")
                     except FileNotFoundError:
                         raise ToolExecutionError(f"Attachment file not found: {file_path}")
                     except PermissionError:
@@ -2884,7 +2679,7 @@ class ReplyEmailTool(BaseTool):
 
             # Send the message
             message.send()
-            self.logger.info(f"Reply sent to {original_from_email} from mailbox: {mailbox}")
+            self.logger.info("Reply sent")
 
             # Determine who the reply was sent to
             reply_to_list = []
@@ -2913,6 +2708,8 @@ class ReplyEmailTool(BaseTool):
 
 class ForwardEmailTool(BaseTool):
     """Tool for forwarding emails to new recipients while preserving original content."""
+
+    mutates = True
 
     def get_schema(self) -> Dict[str, Any]:
         return {
@@ -3099,7 +2896,7 @@ class ForwardEmailTool(BaseTool):
                             )
                             message.attach(attachment)
                             additional_attachment_count += 1
-                            self.logger.info(f"Attached additional file: {file_name} ({len(content)} bytes)")
+                            self.logger.info(f"Attached additional file ({len(content)} bytes)")
                     except FileNotFoundError:
                         raise ToolExecutionError(f"Attachment file not found: {file_path}")
                     except PermissionError:
@@ -3115,7 +2912,7 @@ class ForwardEmailTool(BaseTool):
 
             # Send the message
             message.send()
-            self.logger.info(f"Email forwarded to {', '.join(to_recipients)} from mailbox: {mailbox}")
+            self.logger.info("Email forwarded")
 
             return format_success_response(
                 "Email forwarded successfully",

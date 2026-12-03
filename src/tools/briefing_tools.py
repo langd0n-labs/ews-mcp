@@ -30,6 +30,7 @@ from typing import Any, Dict, List, Optional
 from .base import BaseTool
 from ..services.person_service import PersonService
 from ..exceptions import ToolExecutionError
+from ..exchange_errors import raise_if_exchange_error
 from ..memory import CommitmentRepo
 from ..utils import (
     format_success_response,
@@ -170,6 +171,7 @@ class GenerateBriefingTool(BaseTool):
             query = account.inbox.filter(datetime_received__gte=since).order_by("-datetime_received")
             items = list(query[:limit])
         except Exception as exc:
+            raise_if_exchange_error(exc)
             self.logger.warning(f"briefing: inbox_delta query failed: {exc}")
             return []
         return [
@@ -193,6 +195,7 @@ class GenerateBriefingTool(BaseTool):
             view = account.calendar.view(start=start, end=end)
             items = list(view[:limit])
         except Exception as exc:
+            raise_if_exchange_error(exc)
             self.logger.warning(f"briefing: calendar view failed: {exc}")
             return []
         out: List[Dict[str, Any]] = []
@@ -248,6 +251,7 @@ class GenerateBriefingTool(BaseTool):
             query = tasks.filter(due_date__lt=now.date()).order_by("due_date")
             items = list(query[: limit * 2])
         except Exception as exc:
+            raise_if_exchange_error(exc)
             self.logger.warning(f"briefing: overdue_tasks query failed: {exc}")
             return []
         out: List[Dict[str, Any]] = []
@@ -284,7 +288,8 @@ class GenerateBriefingTool(BaseTool):
             top_senders = [
                 email for email, _ in sorted(seen.items(), key=lambda kv: -kv[1])[:15]
             ]
-        except Exception:
+        except Exception as error:
+            raise_if_exchange_error(error)
             top_senders = []
 
         if not top_senders:
@@ -293,7 +298,8 @@ class GenerateBriefingTool(BaseTool):
         try:
             recent = account.inbox.filter(datetime_received__gte=since).order_by("-datetime_received")
             items = list(recent[:200])
-        except Exception:
+        except Exception as error:
+            raise_if_exchange_error(error)
             return []
         vip_set = {e.lower() for e in top_senders}
         out: List[Dict[str, Any]] = []

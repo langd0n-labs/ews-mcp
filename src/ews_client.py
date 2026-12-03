@@ -2,14 +2,37 @@
 
 from exchangelib import Account, Configuration, DELEGATE, IMPERSONATION, FaultTolerance, Version, EWSTimeZone
 from exchangelib.protocol import BaseProtocol, NoVerifyHTTPAdapter
-from tenacity import retry, stop_after_attempt, wait_exponential, retry_if_exception_type, retry_if_not_exception_type
+from exchangelib.errors import ErrorAccessDenied, UnauthorizedError
+from tenacity import retry, stop_after_attempt, wait_exponential, retry_if_not_exception_type
+from threading import Lock
+from time import monotonic
 import logging
-import pytz
 from typing import Optional, Dict
 
 from .config import Settings
 from .auth import AuthHandler
-from .exceptions import EWSConnectionError, AuthenticationError
+from .exceptions import EWSConnectionError, AuthenticationError, ExchangeThrottledError, ToolTimeoutError
+from .exchange_errors import raise_if_exchange_error
+from .ews_workers import ExchangeWorkers, check_tool_deadline, tool_deadline
+from .utils import redact_error_message
+
+
+class DeadlineAwareRetryPolicy(FaultTolerance):
+    """Keep Exchange back-off and skip retries that cannot fit the tool deadline."""
+
+    def raise_response_errors(self, response):
+        challenge = response.headers.get("WWW-Authenticate", "").lower()
+        if response.status_code == 401 and "invalid_token" in challenge:
+            raise UnauthorizedError("Exchange rejected the access token")
+        return super().raise_response_errors(response)
+
+    def back_off(self, seconds):
+        check_tool_deadline()
+        super().back_off(seconds)
+        wait = self.DEFAULT_BACKOFF if seconds is None else seconds
+        deadline = tool_deadline.get()
+        if deadline is not None and monotonic() + wait >= deadline:
+            raise ExchangeThrottledError(wait)
 
 
 class EWSClient:
@@ -20,6 +43,10 @@ class EWSClient:
         self.auth_handler = auth_handler
         self.logger = logging.getLogger(__name__)
         self._account: Optional[Account] = None
+        self.workers = ExchangeWorkers(config.ews_worker_pool_size, config.ews_worker_queue_depth)
+        self._account_lock = Lock()
+        self._cache_lock = Lock()
+        self._impersonation_lock = Lock()
         self._impersonated_accounts: Dict[str, Account] = {}
 
         # v4.0: unified per-mailbox SQLite cache (body_format, attachment_text,
@@ -47,8 +74,18 @@ class EWSClient:
     def account(self) -> Account:
         """Lazy load account connection."""
         if self._account is None:
-            self._account = self._create_account()
+            self._prepare_device_code_credentials()
+            with self._account_lock:
+                check_tool_deadline()
+                if self._account is None:
+                    self._account = self._create_account()
         return self._account
+
+    def _prepare_device_code_credentials(self):
+        # Device login may take minutes. Run it before taking either account
+        # lock so concurrent callers can detect a pending device login.
+        if self.config.ews_auth_type == "o365devicecode":
+            self.auth_handler.get_credentials()
 
     @property
     def sqlite_cache(self):
@@ -59,37 +96,40 @@ class EWSClient:
         to it, the legacy embedding cache is auto-imported (idempotent —
         the file is renamed .migrated after a successful import).
         """
-        if self._sqlite_cache is None:
-            from pathlib import Path
-            from .cache.sqlite_cache import SQLiteCache
-            data_dir = Path(getattr(self.config, "data_dir", "data"))
-            mailbox_slug = (
-                self.config.ews_email.replace("@", "_at_").replace(".", "_")
-            )
-            db_path = data_dir / f"ews_mcp_{mailbox_slug}.sqlite"
-            self._sqlite_cache = SQLiteCache(db_path)
-            # One-shot migration of the v3.4 JSON embeddings cache.
-            legacy = data_dir / "embeddings" / "embeddings.json"
-            if legacy.exists():
-                legacy_model = (
-                    getattr(self.config, "ai_embedding_model", None)
-                    or "nomic-embed-text"
+        with self._cache_lock:
+            if self._sqlite_cache is None:
+                from pathlib import Path
+                from .cache.sqlite_cache import SQLiteCache
+                data_dir = Path(getattr(self.config, "data_dir", "data"))
+                mailbox_slug = (
+                    self.config.ews_email.replace("@", "_at_").replace(".", "_")
                 )
-                stats = self._sqlite_cache.import_legacy_embeddings_json(
-                    legacy, legacy_model
-                )
-                self.logger.info(
-                    "Embedding cache migrated to SQLite: %s", stats
-                )
+                db_path = data_dir / f"ews_mcp_{mailbox_slug}.sqlite"
+                self._sqlite_cache = SQLiteCache(db_path)
+                # One-shot migration of the v3.4 JSON embeddings cache.
+                legacy = data_dir / "embeddings" / "embeddings.json"
+                if legacy.exists():
+                    legacy_model = (
+                        getattr(self.config, "ai_embedding_model", None)
+                        or "nomic-embed-text"
+                    )
+                    stats = self._sqlite_cache.import_legacy_embeddings_json(
+                        legacy, legacy_model
+                    )
+                    self.logger.info(
+                        "Embedding cache migrated to SQLite: %s", stats
+                    )
         return self._sqlite_cache
 
     @retry(
+        reraise=True,
         stop=stop_after_attempt(3),
         wait=wait_exponential(multiplier=1, min=2, max=10),
-        retry=retry_if_not_exception_type(AuthenticationError)
+        retry=retry_if_not_exception_type((AuthenticationError, ExchangeThrottledError, ToolTimeoutError))
     )
     def _create_account(self) -> Account:
         """Create Exchange account with retry logic."""
+        check_tool_deadline()
         try:
             self.logger.info(f"Connecting to Exchange for {self.config.ews_email}")
             self.logger.info(f"Using timezone: {self.config.timezone}")
@@ -102,7 +142,10 @@ class EWSClient:
                 tz = EWSTimeZone(self.config.timezone)
                 self.logger.info(f"Successfully loaded timezone: {self.config.timezone}")
             except Exception as e:
-                self.logger.warning(f"Failed to load timezone {self.config.timezone}, falling back to UTC: {e}")
+                self.logger.warning(
+                    "Failed to load configured timezone, falling back to UTC: %s",
+                    redact_error_message(str(e)),
+                )
                 tz = EWSTimeZone('UTC')
 
             # Use manual configuration when server URL is provided, otherwise autodiscovery
@@ -163,7 +206,7 @@ class EWSClient:
                 config = Configuration(
                     service_endpoint=ews_url,
                     credentials=credentials,
-                    retry_policy=FaultTolerance(max_wait=30),
+                    retry_policy=DeadlineAwareRetryPolicy(max_wait=30),
                     max_connections=self.config.connection_pool_size
                 )
 
@@ -194,18 +237,21 @@ class EWSClient:
                 _ = account.root.tree()
                 self.logger.info("Successfully connected to Exchange")
             except Exception as tree_error:
+                if not isinstance(tree_error, ErrorAccessDenied):
+                    raise_if_exchange_error(tree_error)
                 self.logger.warning(
                     f"Connected to Exchange, but the folder-tree connectivity "
                     f"check failed (often a tenant policy restriction on a "
-                    f"system folder, not a real connectivity problem): {tree_error}"
+                    f"system folder, not a real connectivity problem): {redact_error_message(str(tree_error))}"
                 )
 
             return account
 
-        except AuthenticationError:
+        except (AuthenticationError, ExchangeThrottledError, ToolTimeoutError):
             raise
         except Exception as e:
-            self.logger.error(f"Failed to create account: {e}")
+            raise_if_exchange_error(e)
+            self.logger.error("Failed to create account: %s", redact_error_message(str(e)))
             raise EWSConnectionError(f"Failed to connect to Exchange: {e}")
 
     def test_connection(self) -> bool:
@@ -216,7 +262,7 @@ class EWSClient:
             self.logger.info("Connection test successful")
             return True
         except Exception as e:
-            self.logger.error(f"Connection test failed: {e}")
+            self.logger.error("Connection test failed: %s", redact_error_message(str(e)))
             return False
 
     def close(self) -> None:
@@ -244,6 +290,7 @@ class EWSClient:
         Raises:
             EWSConnectionError: If impersonation is not enabled or fails
         """
+        check_tool_deadline()
         # Return primary account if no target specified
         if not target_mailbox or target_mailbox.lower() == self.config.ews_email.lower():
             return self.account
@@ -255,6 +302,16 @@ class EWSClient:
                 f"to access mailbox: {target_mailbox}"
             )
 
+        cached = self._impersonated_accounts.get(target_mailbox.lower())
+        if cached is not None:
+            return cached
+
+        self._prepare_device_code_credentials()
+        with self._impersonation_lock:
+            check_tool_deadline()
+            return self._get_impersonated_account(target_mailbox)
+
+    def _get_impersonated_account(self, target_mailbox: str) -> Account:
         # Check cache first
         cache_key = target_mailbox.lower()
         if cache_key in self._impersonated_accounts:
@@ -290,7 +347,7 @@ class EWSClient:
                 config = Configuration(
                     service_endpoint=self._get_ews_url(),
                     credentials=credentials,
-                    retry_policy=FaultTolerance(max_wait=30),
+                    retry_policy=DeadlineAwareRetryPolicy(max_wait=30),
                     max_connections=self.config.connection_pool_size
                 )
 
@@ -324,7 +381,8 @@ class EWSClient:
             return impersonated_account
 
         except Exception as e:
-            self.logger.error(f"Failed to access mailbox {target_mailbox}: {e}")
+            raise_if_exchange_error(e)
+            self.logger.error("Failed to access mailbox: %s", redact_error_message(str(e)))
             raise EWSConnectionError(
                 f"Failed to access mailbox {target_mailbox}: {e}. "
                 f"Ensure the service account has ApplicationImpersonation role "

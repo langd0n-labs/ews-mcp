@@ -14,6 +14,8 @@ from ..utils import format_success_response, safe_get, parse_datetime_tz_aware, 
 class CreateTaskTool(BaseTool):
     """Tool for creating tasks."""
 
+    mutates = True
+
     def get_schema(self) -> Dict[str, Any]:
         return {
             "name": "create_task",
@@ -104,7 +106,7 @@ class CreateTaskTool(BaseTool):
             # Save task
             task.save()
 
-            self.logger.info(f"Created task: {request.subject}")
+            self.logger.info("Created task")
 
             return format_success_response(
                 "Task created successfully",
@@ -235,6 +237,8 @@ class GetTasksTool(BaseTool):
 class UpdateTaskTool(BaseTool):
     """Tool for updating tasks."""
 
+    mutates = True
+
     def get_schema(self) -> Dict[str, Any]:
         return {
             "name": "update_task",
@@ -340,6 +344,8 @@ class UpdateTaskTool(BaseTool):
 class CompleteTaskTool(BaseTool):
     """Tool for marking tasks as complete."""
 
+    mutates = True
+
     def get_schema(self) -> Dict[str, Any]:
         return {
             "name": "complete_task",
@@ -391,6 +397,8 @@ class CompleteTaskTool(BaseTool):
 
 class DeleteTaskTool(BaseTool):
     """Tool for deleting tasks."""
+
+    mutates = True
 
     def get_schema(self) -> Dict[str, Any]:
         return {

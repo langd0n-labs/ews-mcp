@@ -4,6 +4,8 @@ import json
 from typing import Any, Dict, List, Optional
 from datetime import datetime
 
+from .utils import safe_json_dumps
+
 
 class OpenAPIAdapter:
     """Converts MCP tools to OpenAPI/REST endpoints."""
@@ -219,69 +221,61 @@ class OpenAPIAdapter:
             return "Out-of-Office"
         return "Other"
 
-    async def handle_rest_request(self, tool_name: str, body: bytes) -> Dict[str, Any]:
-        """Handle REST API request for a tool.
+    @staticmethod
+    def _tool_response(result):
+        return {
+            "success": result.get("success", False),
+            "data": result,
+            "message": result.get("message", result.get("error", "")),
+        }
 
-        Args:
-            tool_name: Name of the tool to execute
-            body: Request body bytes
+    @staticmethod
+    def _tool_status(result):
+        if result.get("success", False):
+            return 200
+        error_type = str(result.get("error_type", "")).lower()
+        if "validation" in error_type:
+            return 400
+        if "authentication" in error_type:
+            return 401
+        if "throttled" in error_type or "ratelimit" in error_type or "rate_limit" in error_type:
+            return 429
+        if "timeout" in error_type:
+            return 504
+        if error_type == "tooloutcomeunknownerror":
+            return 409
+        if error_type == "exchangebusyerror" or "connection" in error_type:
+            return 503
+        return 500
 
-        Returns:
-            Response dictionary with status code
-        """
+    def _serialize_tool_response(self, result):
+        return safe_json_dumps(self._tool_response(result)).encode("utf-8")
+
+    async def handle_rest_request(self, tool_name: str, body: bytes, *, serialized=False):
+        """Return a response dict or an HTTP status and serialized body."""
+        def error_response(status, **payload):
+            if serialized:
+                return status, safe_json_dumps(payload).encode("utf-8")
+            return {**payload, "status": status}
+
         try:
-            # Parse request body
             try:
-                if body:
-                    arguments = json.loads(body.decode('utf-8'))
-                else:
-                    arguments = {}
-            except (json.JSONDecodeError, UnicodeDecodeError) as e:
-                return {
-                    "error": f"Invalid JSON in request body: {str(e)}",
-                    "status": 400
-                }
+                arguments = json.loads(body.decode("utf-8")) if body else {}
+            except (json.JSONDecodeError, UnicodeDecodeError) as error:
+                return error_response(400, error=f"Invalid JSON in request body: {error}")
 
-            # Check if tool exists
             if tool_name not in self.tools:
-                return {
-                    "error": f"Tool '{tool_name}' not found",
-                    "available_tools": list(self.tools.keys()),
-                    "status": 404
-                }
+                return error_response(
+                    404,
+                    error=f"Tool '{tool_name}' not found",
+                    available_tools=list(self.tools),
+                )
 
-            # Execute tool
             tool = self.tools[tool_name]
+            if serialized:
+                result, payload = await tool.safe_execute_serialized(arguments, self._serialize_tool_response)
+                return self._tool_status(result), payload
             result = await tool.safe_execute(**arguments)
-
-            # Map tool-level failure to an HTTP status so proxies / clients
-            # can branch on the transport-level result. Tools surface the
-            # category in result["error_type"] when available.
-            status = 200
-            if not result.get("success", False):
-                error_type = str(result.get("error_type", "")).lower()
-                if "validation" in error_type:
-                    status = 400
-                elif "authentication" in error_type:
-                    status = 401
-                elif "ratelimit" in error_type or "rate_limit" in error_type:
-                    status = 429
-                elif "connection" in error_type:
-                    status = 503
-                else:
-                    status = 500
-
-            return {
-                "success": result.get("success", False),
-                "data": result,
-                "message": result.get("message", result.get("error", "")),
-                "status": status
-            }
-
-        except Exception as e:
-            # Return error response
-            return {
-                "error": f"Tool execution failed: {str(e)}",
-                "tool": tool_name,
-                "status": 500
-            }
+            return {**self._tool_response(result), "status": self._tool_status(result)}
+        except Exception as error:
+            return error_response(500, error=f"Tool execution failed: {error}", tool=tool_name)

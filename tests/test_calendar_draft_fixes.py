@@ -28,6 +28,7 @@ def tool_instance(cls, account):
     # Avoid initializing production logging, configuration, credentials or accounts.
     tool = object.__new__(cls)
     tool.logger = Mock()
+    tool.ews_client = SimpleNamespace(config=SimpleNamespace(ews_calendar_window_days=31, ews_calendar_max_windows=12))
     tool.get_account = Mock(return_value=account)
     tool.get_mailbox_info = Mock(return_value="mailbox@example.test")
     return tool

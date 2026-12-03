@@ -9,6 +9,9 @@ import os
 import json
 import re
 from exchangelib import EWSTimeZone, EWSDateTime, EWSDate, FileAttachment
+from exchangelib.errors import ErrorAccessDenied
+from .exchange_errors import raise_if_exchange_error
+from .ews_workers import check_tool_deadline
 import pytz
 
 # Cached reference to exchangelib's CalendarEventDetails (used by the
@@ -284,7 +287,8 @@ def safe_get(obj: Any, attr: str, default: Any = None) -> Any:
     """Safely get attribute from object."""
     try:
         return getattr(obj, attr, default)
-    except Exception:
+    except Exception as error:
+        raise_if_exchange_error(error)
         return default
 
 
@@ -423,6 +427,42 @@ def safe_json_dumps(obj: Any, **kwargs) -> str:
     return json.dumps(obj, cls=EWSJSONEncoder, **kwargs)
 
 
+_LOG_EMAIL_ADDRESS = (
+    r"""(?:"(?:\\.|[^"\\])*"|[\w.!#$%&'*+/=?^_\x60{|}~-]+)@"""
+    r"(?:\[[^\]\r\n]+\]|[\w-]+(?:\.[\w-]+)*)"
+)
+_LOG_EMAIL = re.compile(_LOG_EMAIL_ADDRESS)
+_LOG_ADDRESS_PREFIX = r'[^\r\n:;<>"]'
+_LOG_NAMED_ADDRESS = re.compile(
+    rf'(?<!{_LOG_ADDRESS_PREFIX})([ \t]*+)'
+    rf'(?:"(?:\\.|[^"\\\r\n])*"|{_LOG_ADDRESS_PREFIX})*<\s*{_LOG_EMAIL_ADDRESS}\s*>',
+)
+_LOG_PRIVATE_FIELD = (
+    r"(?:subject|(?:(?:html|text)[\s_-]?)?body|(?:display[\s_-]?)?name|"
+    r"sender|from|to|cc|bcc|recipient(?:s)?|(?:email|smtp)[\s_-]?address)"
+)
+_LOG_PRIVATE_XML = re.compile(
+    rf"<(?P<tag>(?:[\w.-]+:)?{_LOG_PRIVATE_FIELD})(?=[\s/>])[^>]*?"
+    r"(?:/>|>.*?(?:</(?P=tag)\s*>|\Z))",
+    re.IGNORECASE | re.DOTALL,
+)
+_LOG_PRIVATE_VALUE = re.compile(
+    rf"""(?<![\w-])((?:[\w.-]+[_-])?{_LOG_PRIVATE_FIELD}["']?\s*[:=]\s*)"""
+    r"""(?:(?:"(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*')(?=\s*(?:[,;}\])]|$))|.*\Z)""",
+    re.IGNORECASE | re.DOTALL,
+)
+
+
+def redact_error_message(message: str) -> str:
+    """Remove mailbox addresses and labeled message content from diagnostics."""
+    message = _LOG_PRIVATE_XML.sub("[redacted]", message)
+    # Unquoted values can span lines and contain punctuation. Redact through
+    # the end of the message when there is no explicit closing delimiter.
+    message = _LOG_PRIVATE_VALUE.sub(r"\1[redacted]", message)
+    message = _LOG_NAMED_ADDRESS.sub(r"\1[redacted]", message)
+    return _LOG_EMAIL.sub("[redacted]", message)
+
+
 def format_error_response(error: Exception, context: str = "") -> Dict[str, Any]:
     """Format error as a short, actionable response.
 
@@ -439,7 +479,6 @@ def format_error_response(error: Exception, context: str = "") -> Dict[str, Any]
     * ``error_class``: fully-qualified class name (module.Class), useful
       for filing bugs against exchangelib or the MCP layer.
     """
-    logger = logging.getLogger(__name__)
     raw = str(error) or ""
     type_name = type(error).__name__
 
@@ -452,7 +491,6 @@ def format_error_response(error: Exception, context: str = "") -> Dict[str, Any]
     if len(prefixed) > 200:
         prefixed = prefixed[:197] + "..."
 
-    logger.error(prefixed)
 
     return {
         "success": False,
@@ -689,16 +727,22 @@ def find_message_for_account(account, message_id):
             for child in parent_folder.children:
                 child_name = safe_get(child, 'name', 'unknown')
                 folders_to_search.append((f"{parent_name}/{child_name}", child))
-        except Exception:
+        except ErrorAccessDenied:
             pass
+        except Exception as error:
+            raise_if_exchange_error(error)
 
     # Search each folder for the message
     for folder_name, folder in folders_to_search:
         try:
+            check_tool_deadline()
             item = folder.get(id=message_id)
             if item:
                 return item
-        except Exception:
+        except ErrorAccessDenied:
+            pass
+        except Exception as error:
+            raise_if_exchange_error(error)
             continue
 
     # Fallback: search from root recursively for custom top-level folders
@@ -707,13 +751,19 @@ def find_message_for_account(account, message_id):
             if folder in [f for _, f in folders_to_search]:
                 continue
             try:
+                check_tool_deadline()
                 item = folder.get(id=message_id)
                 if item:
                     return item
-            except Exception:
+            except ErrorAccessDenied:
+                pass
+            except Exception as error:
+                raise_if_exchange_error(error)
                 continue
-    except Exception:
+    except ErrorAccessDenied:
         pass
+    except Exception as error:
+        raise_if_exchange_error(error)
 
     raise ToolExecutionError(f"Message not found: {message_id}")
 

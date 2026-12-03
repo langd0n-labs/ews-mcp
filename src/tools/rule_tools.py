@@ -29,6 +29,8 @@ from typing import Any, Dict, List, Optional
 from .base import BaseTool
 from .email_tools import resolve_folder_for_account
 from ..exceptions import ToolExecutionError, ValidationError
+from ..ews_workers import check_tool_deadline
+from ..exchange_errors import raise_if_exchange_error
 from ..memory import Rule, RuleRepo, Commitment, CommitmentRepo, new_id
 from ..utils import find_message_for_account, format_success_response, safe_get
 
@@ -132,6 +134,7 @@ async def _apply_actions(
     """Apply a list of validated actions to a message. Returns per-action logs."""
     applied: List[Dict[str, Any]] = []
     for action in actions:
+        check_tool_deadline()
         action_type = action.get("type")
         log_entry: Dict[str, Any] = {"type": action_type, "dry_run": dry_run}
         try:
@@ -200,6 +203,7 @@ async def _apply_actions(
 
             log_entry["status"] = "ok"
         except Exception as exc:
+            raise_if_exchange_error(exc)
             log_entry["status"] = "error"
             log_entry["error"] = str(exc)
         applied.append(log_entry)
@@ -349,6 +353,9 @@ class RuleSimulateTool(BaseTool):
 
 
 class EvaluateRulesOnMessageTool(BaseTool):
+    def is_mutating(self, arguments: dict) -> bool:
+        return not bool(arguments.get("dry_run", False))
+
     def get_schema(self) -> Dict[str, Any]:
         return {
             "name": "evaluate_rules_on_message",

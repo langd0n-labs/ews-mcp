@@ -16,6 +16,9 @@ class OofSettingsTool(BaseTool):
     Replaces: get_oof_settings, set_oof_settings.
     """
 
+    def is_mutating(self, arguments: dict) -> bool:
+        return arguments.get("action") == "set"
+
     def get_schema(self) -> Dict[str, Any]:
         return {
             "name": "oof_settings",

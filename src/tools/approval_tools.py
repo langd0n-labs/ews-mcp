@@ -21,7 +21,7 @@ from __future__ import annotations
 from typing import Any, Dict
 
 from .base import BaseTool
-from ..exceptions import ToolExecutionError, ValidationError
+from ..exceptions import ToolExecutionError, ToolOutcomeUnknownError, ToolTimeoutError, ValidationError
 from ..memory import ApprovalRepo, Approval
 from ..utils import format_success_response
 
@@ -244,6 +244,8 @@ class ExecuteApprovedActionTool(BaseTool):
     5. Delegates execution and returns the tool's result.
     """
 
+    mutates = True
+
     def __init__(self, ews_client, tools_registry: Dict[str, "BaseTool"]):
         super().__init__(ews_client)
         self._tools = tools_registry
@@ -292,6 +294,8 @@ class ExecuteApprovedActionTool(BaseTool):
         # Delegate to the real tool. safe_execute gives us the usual error
         # handling, circuit breaker, audit log, etc.
         result = await tool.safe_execute(**approval.arguments)
+        if result.get("error_type") in {ToolTimeoutError.__name__, ToolOutcomeUnknownError.__name__}:
+            raise ToolOutcomeUnknownError()
         return format_success_response(
             "Approved action executed",
             approval_id=approval_id,

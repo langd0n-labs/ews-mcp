@@ -39,6 +39,8 @@ class FindPersonTool(BaseTool):
     Replaces: find_person, resolve_names, search_contacts, get_contacts.
     """
 
+    run_on_worker = False
+
     def get_schema(self) -> Dict[str, Any]:
         return {
             "name": "find_person",
@@ -91,13 +93,13 @@ class FindPersonTool(BaseTool):
 
         # source="contacts" with no query lists all contacts
         if source == "contacts" and not query:
-            return await self._list_contacts(max_results, target_mailbox)
+            return await self.ews_client.workers.run(self._list_contacts, max_results, target_mailbox)
 
         if not query:
             raise ToolExecutionError("Query parameter is required (except when source='contacts' to list all)")
 
         try:
-            account = self.get_account(target_mailbox)
+            account = await self.ews_client.workers.run(self.get_account, target_mailbox)
             mailbox = self.get_mailbox_info(target_mailbox)
 
             person_service = PersonService(self.ews_client)
@@ -191,7 +193,7 @@ class FindPersonTool(BaseTool):
                 f"Failed to search for person: {type(e).__name__}: {e}"
             )
 
-    async def _list_contacts(self, max_results: int, target_mailbox) -> Dict[str, Any]:
+    def _list_contacts(self, max_results: int, target_mailbox) -> Dict[str, Any]:
         """List all personal contacts (replaces get_contacts tool)."""
         try:
             account = self.get_account(target_mailbox)
@@ -238,6 +240,8 @@ class AnalyzeContactsTool(BaseTool):
 
     Replaces: get_communication_history, analyze_network.
     """
+
+    run_on_worker = False
 
     def get_schema(self) -> Dict[str, Any]:
         return {
@@ -316,7 +320,7 @@ class AnalyzeContactsTool(BaseTool):
             raise ToolExecutionError("email is required for communication_history analysis")
 
         try:
-            account = self.get_account(target_mailbox)
+            account = await self.ews_client.workers.run(self.get_account, target_mailbox)
             mailbox = self.get_mailbox_info(target_mailbox)
 
             start_date = datetime.now(account.default_timezone) - timedelta(days=days_back)
@@ -401,8 +405,8 @@ class AnalyzeContactsTool(BaseTool):
 
             # Run inbox and sent scans concurrently
             inbox_stats, sent_stats = await asyncio.gather(
-                asyncio.to_thread(_scan_inbox),
-                asyncio.to_thread(_scan_sent)
+                self.ews_client.workers.run(_scan_inbox),
+                self.ews_client.workers.run(_scan_sent)
             )
 
             # Merge results
@@ -488,7 +492,7 @@ class AnalyzeContactsTool(BaseTool):
         target_mailbox = kwargs.get("target_mailbox")
 
         try:
-            account = self.get_account(target_mailbox)
+            account = await self.ews_client.workers.run(self.get_account, target_mailbox)
             mailbox = self.get_mailbox_info(target_mailbox)
 
             contacts = await self._gather_contacts(days_back, account)
@@ -567,8 +571,8 @@ class AnalyzeContactsTool(BaseTool):
             return contacts
 
         inbox_contacts, sent_contacts = await asyncio.gather(
-            asyncio.to_thread(_scan_inbox_contacts),
-            asyncio.to_thread(_scan_sent_contacts)
+            self.ews_client.workers.run(_scan_inbox_contacts),
+            self.ews_client.workers.run(_scan_sent_contacts)
         )
 
         # Merge

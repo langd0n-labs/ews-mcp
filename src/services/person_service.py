@@ -7,7 +7,7 @@ This service orchestrates person discovery across multiple sources:
 - Email History (sent/received)
 
 KEY FEATURE: Fixes GAL 0-results bug with intelligent fallback strategies.
-v3.4: asyncio.to_thread for blocking EWS calls, asyncio.gather for concurrent scans.
+Uses the shared Exchange worker pool for blocking calls, asyncio.gather for concurrent scans.
 """
 
 import asyncio
@@ -20,6 +20,7 @@ from ..core.person import Person, PersonSource, CommunicationStats, EmailAddress
 from ..adapters.gal_adapter import GALAdapter
 from ..adapters.cache_adapter import get_cache
 from ..utils import safe_get
+from ..exchange_errors import raise_if_exchange_error
 
 
 class PersonService:
@@ -107,7 +108,7 @@ class PersonService:
         Returns:
             List of Person objects, ranked by relevance
         """
-        self.logger.info(f"🔍 PersonService.find_person: '{query}'")
+        self.logger.info(f"🔍 PersonService.find_person")
 
         # Default to all sources
         if sources is None:
@@ -234,10 +235,11 @@ class PersonService:
         Returns:
             CommunicationStats object or None
         """
-        self.logger.info(f"📊 Getting communication history: {email}")
+        self.logger.info(f"📊 Getting communication history")
 
         try:
-            start_date = datetime.now(self.ews_client.account.default_timezone) - timedelta(days=days_back)
+            account = await self.ews_client.workers.run(self.ews_client.get_account)
+            start_date = datetime.now(account.default_timezone) - timedelta(days=days_back)
             target_email = email.lower()
 
             def _scan_inbox():
@@ -295,8 +297,8 @@ class PersonService:
 
             # Run inbox and sent scans concurrently
             (received_count, recv_first, recv_last), (sent_count, sent_first, sent_last) = await asyncio.gather(
-                asyncio.to_thread(_scan_inbox),
-                asyncio.to_thread(_scan_sent)
+                self.ews_client.workers.run(_scan_inbox),
+                self.ews_client.workers.run(_scan_sent)
             )
 
             # Merge timestamps
@@ -327,6 +329,7 @@ class PersonService:
             return stats
 
         except Exception as e:
+            raise_if_exchange_error(e)
             self.logger.error(f"Failed to get communication history: {e}")
             return None
 
@@ -372,12 +375,14 @@ class PersonService:
                         self.logger.debug(f"Failed to process contact: {e}")
                         continue
             except Exception as e:
+                raise_if_exchange_error(e)
                 self.logger.warning(f"Contacts search failed: {e}")
             return persons
 
         try:
-            return await asyncio.to_thread(_blocking)
+            return await self.ews_client.workers.run(_blocking)
         except Exception as e:
+            raise_if_exchange_error(e)
             self.logger.warning(f"Contacts search failed: {e}")
             return []
 
@@ -399,7 +404,8 @@ class PersonService:
             List of Person objects from email history
         """
         try:
-            start_date = datetime.now(self.ews_client.account.default_timezone) - timedelta(days=days_back)
+            account = await self.ews_client.workers.run(self.ews_client.get_account)
+            start_date = datetime.now(account.default_timezone) - timedelta(days=days_back)
 
             # Determine search type
             is_domain_search = query.startswith("@")
@@ -529,16 +535,16 @@ class PersonService:
             try:
                 inbox_contacts, sent_contacts = await asyncio.wait_for(
                     asyncio.gather(
-                        asyncio.to_thread(_scan_inbox),
-                        asyncio.to_thread(_scan_sent),
+                        self.ews_client.workers.run(_scan_inbox),
+                        self.ews_client.workers.run(_scan_sent),
                     ),
                     timeout=timeout_s,
                 )
             except asyncio.TimeoutError:
                 self.logger.warning(
                     "_search_email_history timed out after %ds "
-                    "(query=%r, days_back=%d, MAX_ITEMS=%d)",
-                    timeout_s, query, days_back, MAX_ITEMS,
+                    "(days_back=%d, MAX_ITEMS=%d)",
+                    timeout_s, days_back, MAX_ITEMS,
                 )
                 # Surface a structured "empty with error_code" rather
                 # than raising — callers that fan out from source="all"
@@ -549,6 +555,7 @@ class PersonService:
                 )
                 return []
             except Exception as exc:
+                raise_if_exchange_error(exc)
                 code = self._classify_email_history_error(exc)
                 self.logger.warning(
                     "_search_email_history %s: %s: %s",
@@ -604,6 +611,7 @@ class PersonService:
             return persons
 
         except Exception as e:
+            raise_if_exchange_error(e)
             self.logger.warning(f"Email history search failed: {e}")
             return []
 
