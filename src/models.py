@@ -1,7 +1,7 @@
 """Pydantic models for EWS MCP Server."""
 
 import re
-from pydantic import BaseModel, EmailStr, Field, field_validator
+from pydantic import BaseModel, EmailStr, Field, field_validator, model_validator
 
 # Bug CON-008: pydantic's ``EmailStr`` uses email-validator, which as of
 # 2.x rejects every reserved TLD from RFC 2606 (.invalid, .test, .example,
@@ -133,7 +133,19 @@ class ShowAsRequest(BaseModel):
     )
 
 
-class CreateAppointmentRequest(ShowAsRequest):
+class UpdateAppointmentRequest(ShowAsRequest):
+    """Validated free/busy and reminder fields for an appointment update."""
+    reminder: Optional[bool] = Field(default=None, description="False disables the reminder")
+    reminder_minutes: Optional[int] = Field(default=None, ge=0, description="Minutes before the event (0 means at time of event)")
+
+    @model_validator(mode="after")
+    def validate_reminder(self):
+        if self.reminder is False and "reminder_minutes" in self.model_fields_set:
+            raise ValueError("reminder_minutes cannot be supplied when reminder is false")
+        return self
+
+
+class CreateAppointmentRequest(UpdateAppointmentRequest):
     """Request model for creating appointment."""
     subject: str = Field(..., min_length=1, description="Appointment subject")
     start_time: datetime = Field(..., description="Start time")
@@ -142,7 +154,7 @@ class CreateAppointmentRequest(ShowAsRequest):
     body: Optional[str] = Field(None, description="Appointment body")
     attendees: Optional[List[EmailStr]] = Field(None, description="Attendee email addresses")
     is_all_day: bool = Field(default=False, description="All day event")
-    reminder_minutes: Optional[int] = Field(15, description="Reminder minutes before")
+    reminder_minutes: Optional[int] = Field(15, ge=0, description="Minutes before the event (0 means at time of event)")
 
     @field_validator("end_time")
     @classmethod

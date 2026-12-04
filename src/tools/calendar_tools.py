@@ -10,7 +10,7 @@ from .base import BaseTool, register_partial_result
 from .calendar_selection import CALENDAR_ID_SCHEMA, select_calendar, verify_item_calendar
 from .calendar_support import (calendar_datetime, recurrence_from_input, calendar_metadata,
                                TIMEZONE_SCHEMA, RECURRENCE_SCHEMA)
-from ..models import CreateAppointmentRequest, MeetingResponse, ShowAsRequest
+from ..models import CreateAppointmentRequest, MeetingResponse, UpdateAppointmentRequest
 from ..exceptions import ToolExecutionError, ToolTimeoutError, ValidationError
 from ..ews_workers import check_tool_deadline
 from ..exchange_errors import raise_if_exchange_error
@@ -138,6 +138,13 @@ SHOW_AS_SCHEMA = {
 }
 
 
+REMINDER_MINUTES_SCHEMA = {
+    "type": "integer",
+    "minimum": 0,
+    "description": "Minutes before the event. 0 means at time of event. Supplying minutes enables the reminder.",
+}
+
+
 class CreateAppointmentTool(BaseTool):
     """Tool for creating calendar appointments."""
 
@@ -184,11 +191,11 @@ class CreateAppointmentTool(BaseTool):
                         "description": "All day event (optional)",
                         "default": False
                     },
-                    "reminder_minutes": {
-                        "type": "integer",
-                        "description": "Reminder minutes before (optional)",
-                        "default": 15
+                    "reminder": {
+                        "type": "boolean",
+                        "description": "False means no reminder. Omit reminder_minutes when false. Defaults to true."
                     },
+                    "reminder_minutes": {**REMINDER_MINUTES_SCHEMA, "default": 15},
                     "categories": {
                         "type": "array",
                         "items": {"type": "string"},
@@ -246,9 +253,12 @@ class CreateAppointmentTool(BaseTool):
             if request.body:
                 item.body = request.body
 
-            if request.reminder_minutes is not None:
+            if request.reminder is False:
+                item.reminder_is_set = False
+            elif request.reminder is True or request.reminder_minutes is not None:
                 item.reminder_is_set = True
-                item.reminder_minutes_before_start = request.reminder_minutes
+                if request.reminder_minutes is not None:
+                    item.reminder_minutes_before_start = request.reminder_minutes
 
             # Add attendees
             if request.attendees:
@@ -528,6 +538,11 @@ class UpdateAppointmentTool(BaseTool):
                         "type": "string",
                         "description": "New body (optional)"
                     },
+                    "reminder": {
+                        "type": "boolean",
+                        "description": "False means no reminder. Omit reminder_minutes when false. True enables the reminder."
+                    },
+                    "reminder_minutes": REMINDER_MINUTES_SCHEMA,
                     "categories": {
                         "type": "array",
                         "items": {"type": "string"},
@@ -549,7 +564,7 @@ class UpdateAppointmentTool(BaseTool):
     async def execute(self, **kwargs) -> Dict[str, Any]:
         """Update appointment."""
         item_id = kwargs.get("item_id")
-        show_as_request = self.validate_input(ShowAsRequest, **kwargs)
+        request = self.validate_input(UpdateAppointmentRequest, **kwargs)
 
         try:
             target_mailbox = kwargs.get("target_mailbox")
@@ -591,7 +606,7 @@ class UpdateAppointmentTool(BaseTool):
                 item.recurrence = recurrence_from_input(kwargs["recurrence"])
 
             if "show_as" in kwargs:
-                item.legacy_free_busy_status = show_as_request.show_as
+                item.legacy_free_busy_status = request.show_as
 
             # Update fields
             if "subject" in kwargs:
@@ -627,6 +642,12 @@ class UpdateAppointmentTool(BaseTool):
                       "location": "location", "body": "body", "categories": "categories",
                       "recurrence": "recurrence", "show_as": "legacy_free_busy_status"}
             changed = [field for key, field in fields.items() if key in kwargs]
+            if request.reminder is not None or request.reminder_minutes is not None:
+                item.reminder_is_set = request.reminder is not False
+                changed.append("reminder_is_set")
+            if request.reminder_minutes is not None:
+                item.reminder_minutes_before_start = request.reminder_minutes
+                changed.append("reminder_minutes_before_start")
             if not changed and not kwargs.get("inline_attachments"):
                 raise ValidationError("Supply an appointment field to update")
             inline_count = attach_inline_files(item, kwargs.get("inline_attachments", []))
